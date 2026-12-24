@@ -1003,7 +1003,7 @@ mod tests {
     /// origin — never the window's place on the desktop.
     fn frame(w: f64, h: f64, scale: f32, seq: u64) -> WindowFrame {
         WindowFrame {
-            pixels: Vec::new(),
+            pixels: Arc::new(Vec::new()),
             width: (w * f64::from(scale)) as u32,
             height: (h * f64::from(scale)) as u32,
             stride: (w * f64::from(scale)) as usize * 4,

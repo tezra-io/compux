@@ -155,8 +155,9 @@ pub struct Sample {
 /// is the quantity a naive reading takes it for.
 #[derive(Clone, Debug)]
 pub struct WindowFrame {
-    /// BGRA, `stride` bytes per row.
-    pub pixels: Vec<u8>,
+    /// BGRA, `stride` bytes per row. Shared and never written once the frame is
+    /// made: a clone of the frame copies its facts and shares this buffer.
+    pub pixels: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub stride: usize,
@@ -208,7 +209,7 @@ impl WindowFrame {
     /// when there are no pixels to keep instead.
     pub fn without_pixels(sample: Sample) -> WindowFrame {
         WindowFrame {
-            pixels: Vec::new(),
+            pixels: Arc::new(Vec::new()),
             width: 0,
             height: 0,
             stride: 0,
@@ -484,7 +485,9 @@ impl Slot {
     ///
     /// The frame is CLONED rather than taken: a settle looks many times and a view
     /// that has stopped changing must keep answering the same picture, not answer
-    /// once and then report that nothing arrived.
+    /// once and then report that nothing arrived. The clone copies the frame's
+    /// facts and shares its pixels, so no look copies a picture under the lock,
+    /// and a frame replaced while a look holds it is let go when that look is.
     pub fn peek(&self, after: Option<Fence>, now_ns: u128) -> Result<WindowFrame, FrameError> {
         if let Some(condition) = self.lock_condition().clone() {
             return Err(condition);
@@ -734,7 +737,8 @@ pub mod sck {
         } else {
             let bytes = stride * height as usize;
             // SAFETY: the buffer is locked for reading, and `stride * height` is
-            // exactly the region CoreVideo describes.
+            // exactly the region CoreVideo describes. This is the frame's one copy:
+            // every look after it shares it.
             Some(unsafe { std::slice::from_raw_parts(base as *const u8, bytes) }.to_vec())
         };
 
@@ -746,7 +750,7 @@ pub mod sck {
         };
 
         delivery.slot.offer(WindowFrame {
-            pixels,
+            pixels: Arc::new(pixels),
             width,
             height,
             stride,
@@ -1216,9 +1220,11 @@ impl Recorder {
         self.slot.offer(WindowFrame {
             // A recognisable BGRA ramp, padded to `stride` so the row padding is
             // really there for `to_rgba` to drop.
-            pixels: (0..stride * height as usize)
-                .map(|byte| byte as u8)
-                .collect(),
+            pixels: Arc::new(
+                (0..stride * height as usize)
+                    .map(|byte| byte as u8)
+                    .collect(),
+            ),
             width,
             height,
             stride,
@@ -1442,6 +1448,86 @@ mod tests {
         }
     }
 
+    /// A live frame of `pixels`, two pixels wide and one row high, stamped `seq`.
+    fn holding(pixels: Vec<u8>, seq: u64) -> WindowFrame {
+        WindowFrame {
+            pixels: Arc::new(pixels),
+            width: 2,
+            height: 1,
+            stride: 8,
+            captured_at_ns: 1_000,
+            display_time_mach: Some(1_000),
+            seq,
+            content_rect: None,
+            reported_scale: None,
+            status: Health::Live,
+        }
+    }
+
+    // A look copies the frame's facts and shares its pixels: however many looks
+    // hold one frame, there is one buffer of it.
+    #[test]
+    fn every_look_at_one_frame_shares_one_buffer_of_its_pixels() {
+        let slot = Slot::new();
+        slot.offer(holding(vec![7; 8], 1));
+
+        let looks: Vec<WindowFrame> = (0..3)
+            .map(|_| slot.peek(None, 1_000).expect("a frame"))
+            .collect();
+
+        let buffer = looks[0].pixels.as_ptr();
+        assert!(
+            looks.iter().all(|look| look.pixels.as_ptr() == buffer),
+            "one buffer for every look, not a copy each"
+        );
+    }
+
+    // The one copy a frame costs is made as the native buffer is unlocked. The
+    // slot keeps that buffer, and nothing done under its lock copies it: not the
+    // offer, not an idle sample, not a look.
+    #[test]
+    fn nothing_under_the_slots_lock_copies_the_pixels() {
+        let slot = Slot::new();
+        let pixels = vec![7; 8];
+        let delivered = pixels.as_ptr();
+        slot.offer(holding(pixels, 1));
+
+        let look = slot.peek(None, 1_000).expect("a frame");
+        assert_eq!(look.pixels.as_ptr(), delivered, "the delivered buffer");
+
+        slot.note(Sample {
+            status: Health::Idle,
+            seq: 2,
+            captured_at_ns: 1_100,
+            display_time_mach: Some(1_100),
+        });
+        let unchanged = slot.peek(None, 1_100).expect("the unchanged picture");
+        assert_eq!(unchanged.seq, 2, "with the idle sample's sequence");
+        assert_eq!(unchanged.pixels.as_ptr(), delivered, "and the same buffer");
+    }
+
+    // A frame replaced while a look holds it stays that look's, and only that
+    // look's: the slot keeps one frame, and the old one goes when the look does.
+    #[test]
+    fn a_replaced_frame_is_released_when_its_last_look_lets_go() {
+        let slot = Slot::new();
+        let pixels = vec![1; 8];
+        let first = pixels.as_ptr();
+        slot.offer(holding(pixels, 1));
+        let look = slot.peek(None, 1_000).expect("the first frame");
+
+        slot.offer(holding(vec![2; 8], 2));
+
+        assert_eq!(slot.peek(None, 1_000).map(|frame| frame.seq), Ok(2));
+        assert_eq!(look.pixels.as_ptr(), first, "the look holds the first");
+        assert_eq!(look.pixels[0], 1);
+        assert_eq!(Arc::strong_count(&look.pixels), 1, "the slot none of it");
+
+        let released = Arc::downgrade(&look.pixels);
+        drop(look);
+        assert!(released.upgrade().is_none(), "gone with its last look");
+    }
+
     #[test]
     fn only_the_newest_frame_is_kept() {
         let recorder = frames();
@@ -1568,10 +1654,10 @@ mod tests {
     fn row_padding_is_dropped_and_the_channels_are_put_in_order() {
         let frame = WindowFrame {
             // Two rows of two BGRA pixels, padded to 12 bytes a row.
-            pixels: vec![
+            pixels: Arc::new(vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 0xEE, 0xEE, 0xEE, 0xEE, //
                 9, 10, 11, 12, 13, 14, 15, 16, 0xEE, 0xEE, 0xEE, 0xEE,
-            ],
+            ]),
             width: 2,
             height: 2,
             stride: 12,
@@ -1595,7 +1681,7 @@ mod tests {
     #[test]
     fn a_frame_that_does_not_describe_a_picture_is_refused_not_guessed_at() {
         let short = WindowFrame {
-            pixels: vec![0; 4],
+            pixels: Arc::new(vec![0; 4]),
             width: 4,
             height: 2,
             stride: 16,

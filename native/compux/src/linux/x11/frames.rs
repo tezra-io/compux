@@ -1190,7 +1190,7 @@ impl Watch {
         black_out(&mut pixels, crop, self.proven);
         let width = crop.width;
         Ok(Some(WindowFrame {
-            pixels,
+            pixels: Arc::new(pixels),
             width,
             height: crop.height,
             stride: width as usize * BYTES_PER_PIXEL,
@@ -1658,7 +1658,7 @@ mod tests {
 
     fn frame() -> WindowFrame {
         WindowFrame {
-            pixels: vec![0; 4],
+            pixels: Arc::new(vec![0; 4]),
             width: 1,
             height: 1,
             stride: 4,
