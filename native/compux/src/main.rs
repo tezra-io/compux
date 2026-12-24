@@ -2244,6 +2244,7 @@ fn select_target(
             windows: &worker.windows,
             ax: &worker.ax,
             identities: &worker.identities,
+            cutoff_ms: worker.cutoff_ms,
             launcher: &worker.launcher,
             emitter,
             stream: new_window_stream(gate, &worker.pixels),
@@ -5196,7 +5197,7 @@ fn windows(req: &Value, gate: &Gate, worker: &mut Worker) -> Result<Value, Failu
     let full = Region::full(&geom);
     let mut listed = window_entries(&geom, &full, listed_windows(worker)?)?;
     listed.truncate(MAX_WINDOWS);
-    let listed = with_identities(listed, &worker.identities);
+    let listed = with_identities(listed, &worker.identities, gate, worker.cutoff_ms)?;
 
     let mut payload = json!({ "ok": true, "windows": listed });
     let observation = worker.observations.mint(observation::Minting {
@@ -5289,10 +5290,19 @@ struct Row {
 
 /// The rows as the wire lists them, each with the identity of the process that
 /// owns its window (PROTOCOL.md §10): each process read once, and `null` for a
-/// window that names no process or whose process proved nothing.
-fn with_identities(rows: Vec<Row>, identities: &app_identity::Reader) -> Vec<Value> {
-    let proved = identities.each(rows.iter().filter_map(|row| row.pid));
-    rows.into_iter()
+/// window that names no process or whose process proved nothing. The wait ends
+/// with the request's deadline, and a Stop ends the listing.
+fn with_identities(
+    rows: Vec<Row>,
+    identities: &app_identity::Reader,
+    gate: &Gate,
+    cutoff_ms: Option<u64>,
+) -> Result<Vec<Value>, Failure> {
+    let proved = identities
+        .each(rows.iter().filter_map(|row| row.pid), gate, cutoff_ms)
+        .map_err(barred)?;
+    Ok(rows
+        .into_iter()
         .map(|Row { pid, mut entry }| {
             let identity = pid
                 .and_then(|pid| proved.get(&pid))
@@ -5300,7 +5310,7 @@ fn with_identities(rows: Vec<Row>, identities: &app_identity::Reader) -> Vec<Val
             entry["identity"] = app_identity::wire(identity);
             entry
         })
-        .collect()
+        .collect())
 }
 
 fn window_entries(
@@ -6741,7 +6751,10 @@ mod tests {
                 row(None, 4),
             ],
             &identities,
-        );
+            &idle_gate(),
+            None,
+        )
+        .expect("nothing stopped the listing");
 
         let notes =
             json!({ "bundle_id": "com.example.notes", "team_id": "A1B2C3D4E5", "apple": false });
@@ -6757,6 +6770,30 @@ mod tests {
         let mut asked = signatures.asked();
         asked.sort_unstable();
         assert_eq!(asked, vec![100, 200]);
+    }
+
+    // A Stop while a listing waits for its identities ends the listing, as it ends
+    // any other wait: the listing is refused, never answered late.
+    #[test]
+    fn a_stop_ends_a_listing_that_waits_for_identities() {
+        let signatures = app_identity::Scripted::stuck_on(Vec::new(), vec![100]);
+        let identities = app_identity::Reader::within(signatures.clone(), Duration::from_secs(10));
+        let gate = idle_gate();
+        gate.control(wire::ControlAction::Pause, None);
+
+        let refused = with_identities(
+            vec![Row {
+                pid: Some(100),
+                entry: json!({ "id": 1 }),
+            }],
+            &identities,
+            &gate,
+            None,
+        )
+        .expect_err("a Stop ends it");
+
+        assert_eq!(refused.code, "cancelled");
+        signatures.release();
     }
 
     // --- M28 B1/B2/B3: overlay placement ------------------------------------

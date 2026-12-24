@@ -401,6 +401,9 @@ pub struct Selecting<'a> {
     pub windows: &'a Arc<dyn Windows>,
     pub ax: &'a Rc<dyn crate::ax::Ax>,
     pub identities: &'a app_identity::Reader,
+    /// When the request must have answered, on the gate's clock, where it named a
+    /// `deadline_ms`: the wait for the bound process's identity ends there.
+    pub cutoff_ms: Option<u64>,
     pub launcher: &'a Arc<dyn indicator::Launcher>,
     pub emitter: &'a crate::capture::Emitter,
     /// A fresh stream for this binding. Given rather than made here so a test can
@@ -488,8 +491,12 @@ pub fn select(
     let geometry = transform(&first, &window.bounds)?;
 
     // The binding holds the window now, and its process by its start time: the
-    // identity is read from that process here, never taken from the listing.
-    let identity = selecting.identities.one(window.pid);
+    // identity is read from that process here, never taken from the listing. A
+    // Stop ends the wait, and the request's deadline cuts it short.
+    let identity = selecting
+        .identities
+        .one(window.pid, gate, selecting.cutoff_ms)
+        .map_err(crate::barred)?;
     same_process(
         started_at,
         selecting.ax.process_started_at(window.pid),
@@ -1405,6 +1412,7 @@ mod tests {
                 windows: &windows,
                 ax: &ax,
                 identities,
+                cutoff_ms: None,
                 launcher: &launcher,
                 emitter: &crate::capture::Emitter::capturing(),
                 stream,
@@ -1448,6 +1456,23 @@ mod tests {
             json!({ "bundle_id": "com.example.notes", "team_id": "A1B2C3D4E5", "apple": false })
         );
         assert_eq!(signatures.asked(), vec![200]);
+    }
+
+    // A Stop while the selection waits for the bound process's identity ends the
+    // selection: nothing is bound.
+    #[test]
+    fn a_stop_while_the_identity_is_read_binds_nothing() {
+        let gate = system_gate();
+        gate.control(crate::wire::ControlAction::Pause, None);
+
+        let Err(refused) = select_window_20(
+            &gate,
+            crate::ax::Recorder::new(200, Vec::new()),
+            &notes_signed_by(200),
+        ) else {
+            panic!("the window was bound");
+        };
+        assert_eq!(refused.code, "cancelled");
     }
 
     // The identity is read after the binding took the process's start time. A
@@ -1817,6 +1842,7 @@ mod tests {
                 identities: &crate::app_identity::Reader::new(crate::app_identity::Scripted::new(
                     Vec::new(),
                 )),
+                cutoff_ms: None,
                 launcher: &launching,
                 emitter: &crate::capture::Emitter::capturing(),
                 stream: stream.clone(),

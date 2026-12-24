@@ -13,19 +13,22 @@
 //! and `WM_CLASS` are properties a client writes on its own window, so
 //! [`Unproven`] answers none for every process. [`Reader`] sits above the seam:
 //! each distinct process read once, all at the same time, and none waited on
-//! past its budget. It is tested against [`Scripted`].
+//! past its budget or the request's deadline; a Stop ends the wait. It is tested
+//! against [`Scripted`].
 //!
 //! **Nothing is kept.** A pid is reused, so every request that reports an
 //! identity reads it again.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+
+use crate::gate::{Gate, Refusal, CHECKPOINT_MS};
 
 /// How long one request waits for the identities it reports. A read checks the
 /// process's code directory on disk against what the kernel holds, a few
@@ -131,15 +134,29 @@ impl Reader {
     }
 
     /// One process's identity: a bound window's.
-    pub fn one(&self, pid: i32) -> Option<AppIdentity> {
-        self.each([pid]).remove(&pid).flatten()
+    pub fn one(
+        &self,
+        pid: i32,
+        gate: &Gate,
+        cutoff_ms: Option<u64>,
+    ) -> Result<Option<AppIdentity>, Refusal> {
+        Ok(self.each([pid], gate, cutoff_ms)?.remove(&pid).flatten())
     }
 
     /// Each distinct process's identity, read once, all at the same time. A
-    /// process whose read has not answered within the budget, or that found
-    /// [`MAX_RUNNING_READS`] reads running, has none.
-    pub fn each(&self, pids: impl IntoIterator<Item = i32>) -> HashMap<i32, Option<AppIdentity>> {
-        let deadline = Instant::now() + self.budget;
+    /// process whose read has not answered within the budget, or by the request's
+    /// `cutoff_ms` (on the gate's clock), or that found [`MAX_RUNNING_READS`]
+    /// reads running, has none. A Stop ends the wait: `Err(Cancelled)`.
+    pub fn each(
+        &self,
+        pids: impl IntoIterator<Item = i32>,
+        gate: &Gate,
+        cutoff_ms: Option<u64>,
+    ) -> Result<HashMap<i32, Option<AppIdentity>>, Refusal> {
+        let left = cutoff_ms.map_or(self.budget, |cutoff| {
+            Duration::from_millis(cutoff.saturating_sub(gate.now_ms()))
+        });
+        let deadline = Instant::now() + self.budget.min(left);
         let (sender, answers) = mpsc::channel();
         let mut identities = HashMap::new();
 
@@ -152,12 +169,22 @@ impl Reader {
         // one has answered.
         drop(sender);
 
-        while let Ok((pid, identity)) =
-            answers.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            identities.insert(pid, identity);
+        // Waited on in slices no longer than the gate's checkpoint, so a Stop ends
+        // this wait as it ends a sleep.
+        loop {
+            gate.checkpoint()?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(identities);
+            }
+            match answers.recv_timeout(left.min(Duration::from_millis(CHECKPOINT_MS))) {
+                Ok((pid, identity)) => {
+                    identities.insert(pid, identity);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(identities),
+            }
         }
-        identities
     }
 
     fn start(&self, pid: i32, answers: &Sender<(i32, Option<AppIdentity>)>) {
@@ -462,6 +489,13 @@ mod tests {
     /// Short, because the read it bounds never answers: the wait is the test.
     const STUCK: Duration = Duration::from_millis(20);
 
+    fn gate() -> Gate {
+        Gate::new(
+            "boot-test".to_string(),
+            Arc::new(crate::gate::SystemClock::new()),
+        )
+    }
+
     // Each process once, however many of its windows are listed, and each its own
     // answer: one with no valid signature has none.
     #[test]
@@ -472,7 +506,9 @@ mod tests {
         ]);
         let reader = Reader::within(scripted.clone(), ARRIVAL);
 
-        let identities = reader.each([100, 200, 100, 300, 200]);
+        let identities = reader
+            .each([100, 200, 100, 300, 200], &gate(), None)
+            .expect("nothing stopped it");
 
         assert_eq!(identities.len(), 3);
         assert_eq!(identities[&100], Some(signed("com.example.notes")));
@@ -490,8 +526,46 @@ mod tests {
         let scripted = Scripted::stuck_on(vec![(7, signed("com.example.stuck"))], vec![7]);
         let reader = Reader::within(scripted.clone(), STUCK);
 
-        assert_eq!(reader.one(7), None);
+        assert_eq!(reader.one(7, &gate(), None), Ok(None));
 
+        scripted.release();
+    }
+
+    // The request's own deadline ends the wait however much of the budget is left.
+    #[test]
+    fn a_wait_for_identities_ends_at_the_requests_deadline() {
+        let scripted = Scripted::stuck_on(Vec::new(), vec![7]);
+        let reader = Reader::within(scripted.clone(), ARRIVAL);
+        let gate = gate();
+        let started = Instant::now();
+
+        assert_eq!(reader.one(7, &gate, Some(gate.now_ms() + 20)), Ok(None));
+        assert!(started.elapsed() < ARRIVAL, "it waited out the budget");
+
+        scripted.release();
+    }
+
+    // A Stop during the wait ends it, as it ends a sleep: refused, never answered
+    // once the read comes back.
+    #[test]
+    fn a_stop_ends_the_wait_for_identities() {
+        let scripted = Scripted::stuck_on(Vec::new(), vec![7]);
+        let reader = Reader::within(scripted.clone(), ARRIVAL);
+        let gate = gate();
+        let stopper = {
+            let (gate, scripted) = (gate.clone(), scripted.clone());
+            thread::spawn(move || {
+                let asked = Instant::now() + ARRIVAL;
+                while !scripted.asked().contains(&7) && Instant::now() < asked {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                gate.control(crate::wire::ControlAction::Pause, None);
+            })
+        };
+
+        assert_eq!(reader.one(7, &gate, None), Err(Refusal::Cancelled));
+
+        stopper.join().expect("the stop was sent");
         scripted.release();
     }
 
@@ -503,9 +577,9 @@ mod tests {
         let reader = Reader::within(scripted.clone(), STUCK);
 
         for _ in 0..MAX_RUNNING_READS {
-            assert_eq!(reader.one(7), None);
+            assert_eq!(reader.one(7, &gate(), None), Ok(None));
         }
-        assert_eq!(reader.one(8), None, "the cap is reached");
+        assert_eq!(reader.one(8, &gate(), None), Ok(None), "the cap is reached");
         assert!(!scripted.asked().contains(&8), "{:?}", scripted.asked());
 
         scripted.release();
