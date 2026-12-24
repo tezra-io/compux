@@ -3404,8 +3404,12 @@ running helper is part of what this step records.
   `ax_binding_unavailable`, "did not answer in time". `kill -CONT` it and send the
   line again: it works under the same `target_id`.
 * Minimize the fixture window: `target_minimized`. Bring it back: it works again.
-* Close the fixture window: `target_unavailable`, and the detail says it was
-  closed. Only a new `select_target` binds again.
+* Close the fixture window: `target_unavailable`, whatever the detail says. A
+  window whose accessibility element names nothing says it "was closed", one the
+  window server no longer lists says it "is gone", and a fixture that quit with
+  its window says it is "no longer running": which one comes first depends on how
+  the application closes it. Write down which, never `ax_binding_unavailable`.
+  Only a new `select_target` binds again.
 
 ## 7. What this check still cannot prove
 
