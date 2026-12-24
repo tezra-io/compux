@@ -545,13 +545,19 @@ input. A pause ends it at once (`cancelled`).
 - **macOS** watches the application for the wait. Before the first look it subscribes to the application's
   accessibility notifications (a control created, destroyed, renamed or changing value; a layout or a list that
   changed; a window, sheet or menu that opened or closed; focus), and it unsubscribes when the wait ends, however it
-  ends. A notification brings the next look forward to 25 ms after it, so a burst is one look; with nothing
-  announced a look comes every 250 ms, which is how long a change the application does not announce waits at worst
-  (being `enabled` has no notification of its own). A notification is only a reason to look: only a look says the
-  condition holds. A wait that cannot subscribe ends before it reads anything, refused `ax_action_failed`, or
-  `ax_timed_out` when the application took the subscription and did not answer; the detail names the notification
-  and the AXError. A notification the application never posts, and an application that has quit, are not refusals:
-  the 250 ms look covers them.
+  ends. A notification brings the next look forward to 25 ms after it, never within 100 ms of the last, so a burst is
+  one look. With nothing announced, a wait goes 250 ms between looks only when every change that can make its
+  condition hold has a notification: `value` (`AXValueChanged`), `window_title` (`AXTitleChanged`, and
+  `AXFocusedWindowChanged` for the focused window's) and `menu_open` (`AXMenuOpened`); 250 ms is then how long a
+  change the application failed to announce waits at worst. Every other condition looks every 100 ms, as before,
+  because something it reads changes unannounced: being `enabled` has no notification; `appears`, `text` and
+  `disappears` by `role`/`name` read a control's name, which may be its description, and its frame, and no
+  notification the wait subscribes to announces either; and an application that quits, which ends a `disappears` or a
+  `menu_closed`, announces nothing. A notification is only a reason to look: only a look says the condition holds. A
+  wait that cannot subscribe ends before it reads anything, refused `ax_action_failed`, or `ax_timed_out` when the
+  application took the subscription and did not answer; the detail names the notification and the AXError. A
+  notification the application never posts, and an application that has quit, are not refusals: the next look covers
+  them.
 - **Linux** looks every 100 ms.
 
 **The request's deadline.** A wait never outlives the request that asked for it. The wait is the smaller of
