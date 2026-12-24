@@ -132,15 +132,32 @@ defmodule Compux.Protocol13Test do
       end
     end
 
-    test "mode/1 reads the mode a selection says it bound" do
-      assert Protocol.mode(%{"target_id" => "t1", "mode" => "semantic"}) == {:ok, :semantic}
-      assert Protocol.mode(%{"target_id" => "t1", "mode" => "visual"}) == {:ok, :visual}
+    test "target_mode/1 reads a binding's mode from its selection, a receipt or an action's reply" do
+      assert Protocol.target_mode(%{"target_id" => "t1", "target_mode" => "semantic"}) ==
+               {:ok, :semantic}
 
-      assert {:error, reason} = Protocol.mode(%{"target_id" => "t1", "mode" => "pixels"})
-      assert reason =~ "mode"
+      assert Protocol.target_mode(%{"dispatch" => "sent", "target_mode" => "visual"}) ==
+               {:ok, :visual}
 
-      assert {:error, reason} = Protocol.mode(%{"target_id" => "t1"})
+      assert Protocol.target_mode(%{"ok" => true, "receipt" => %{"target_mode" => "semantic"}}) ==
+               {:ok, :semantic}
+
+      assert {:error, reason} =
+               Protocol.target_mode(%{"target_id" => "t1", "target_mode" => "pixels"})
+
+      assert reason =~ "target_mode"
+
+      # One name for one fact: a selection's mode is `target_mode`, never `mode`.
+      assert {:error, reason} = Protocol.target_mode(%{"target_id" => "t1", "mode" => "semantic"})
       assert reason =~ "protocol-13"
+
+      assert {:error, reason} =
+               Protocol.target_mode(%{"ok" => true, "receipt" => %{"dispatch" => "sent"}})
+
+      assert reason =~ "named no window"
+
+      assert {:error, reason} = Protocol.target_mode("semantic")
+      assert reason =~ "map"
     end
   end
 end

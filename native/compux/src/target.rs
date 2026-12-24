@@ -961,7 +961,7 @@ pub fn selected_payload(target: &Target) -> Value {
         "app": target.app,
         "title": target.title,
         "identity": app_identity::wire(target.identity.as_ref()),
-        "mode": mode.as_str(),
+        "target_mode": mode.as_str(),
         "methods": methods(mode, target.ax_binding),
         "ax_binding": target.ax_binding.as_str(),
     })
@@ -2242,7 +2242,11 @@ mod tests {
 
         assert_eq!(target.sight.mode(), wire::Mode::Semantic);
         let payload = selected_payload(&target);
-        assert_eq!(payload["mode"], json!("semantic"));
+        assert_eq!(payload["target_mode"], json!("semantic"));
+        assert!(
+            payload.get("mode").is_none(),
+            "one name for one fact: {payload}"
+        );
         assert_eq!(payload["methods"], json!(["ax"]));
         assert_eq!(payload["ax_binding"], json!("bound"));
         assert_eq!(launcher.spawns(), 1, "the badge is up");
@@ -2279,7 +2283,10 @@ mod tests {
         )
         .unwrap_or_else(|refused| panic!("the window binds visual too: {refused:?}"));
         assert_eq!(stream.started().len(), 1, "the counter counts");
-        assert_eq!(selected_payload(&visual.target)["mode"], json!("visual"));
+        assert_eq!(
+            selected_payload(&visual.target)["target_mode"],
+            json!("visual")
+        );
     }
 
     // Two windows of one application with the same title: the one at the bound

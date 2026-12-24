@@ -476,18 +476,20 @@ defmodule Compux do
       `elements`, `wait_for` and the verbs on a reference work in it, and anything
       that needs a picture or a point is refused `visual_binding_required`. The
       window must have exactly one matching accessibility window
-      (`ax_binding_unavailable` otherwise), and a session that cannot bind one
-      (X11) refuses it `semantic_binding_unavailable`.
+      (`ax_binding_unavailable` otherwise). X11, which binds visual only, refuses
+      it `semantic_binding_unavailable`.
     * `:visual` — by its pixels too, from its own stream of frames.
 
+  A session that binds no window refuses either mode `target_binding_unavailable`.
   The reply carries the `target_id` to pass as `:target_id` from then on, the
-  `mode` (`Compux.Protocol.mode/1`), the window's `app` and `title`, the
-  `identity` its process's signature proves, read again from the bound process
+  `target_mode` (`Compux.Protocol.target_mode/1`), the window's `app` and `title`,
+  the `identity` its process's signature proves, read again from the bound process
   (v13, `Compux.Protocol.app_identity/1`), the `methods` this binding really offers
   (`ax` alone on a semantic binding; on a visual one `foreground_hid`, plus `ax`
   where exactly one of the application's accessibility windows matched this one),
   `ax_binding`, and for a visual binding a first observation of the window. Every
-  receipt of an action naming the window carries its `target_mode`.
+  receipt of an action naming the window carries its `target_mode` too, read by
+  the same function.
 
   One target per helper: selecting again replaces it, and moving to the other mode
   is selecting again. A bound window is watched, so an action that names one is

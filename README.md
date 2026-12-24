@@ -68,7 +68,9 @@ the verbs on a reference act on them. A screenshot, a click or a key on it is
 refused `visual_binding_required` rather than served from a picture. List with
 `Compux.windows(cu, mode: :semantic)` to choose one without reading a display;
 `hello`'s `capabilities["target_modes"]` says which modes the session offers. X11
-binds `:visual` only. PROTOCOL.md, "Two binding modes".
+binds `:visual` only. `Compux.Protocol.target_mode/1` reads the mode back from the
+selection, or from the reply of any action that names the window. PROTOCOL.md, "Two
+binding modes".
 
 What binding one buys, and what it costs:
 

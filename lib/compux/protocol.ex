@@ -343,20 +343,31 @@ defmodule Compux.Protocol do
     do: {:error, "a window's identity is read from a reply map, not #{inspect(other)}"}
 
   @doc """
-  The mode a `select_target` reply says the window was bound in (v13, PROTOCOL.md
-  §10.2): `{:ok, :semantic}` or `{:ok, :visual}`. Every receipt of an action that
-  named the window says the same as `"target_mode"`. Any other value, or a reply
-  without the field, is `{:error, reason}`.
+  The mode of the binding a reply reports, as its `"target_mode"` (v13, PROTOCOL.md
+  §10.2): `{:ok, :semantic}` or `{:ok, :visual}`. Read from a `select_target`
+  reply, from the reply of an action that named the window (its receipt says the
+  mode), or from that receipt itself. Any other value, a map without the field (an
+  action that named no window, or a helper before protocol 13), or anything but a
+  map is `{:error, reason}`.
   """
-  @spec mode(map()) :: {:ok, :semantic | :visual} | {:error, String.t()}
-  def mode(%{"mode" => "semantic"}), do: {:ok, :semantic}
-  def mode(%{"mode" => "visual"}), do: {:ok, :visual}
+  @spec target_mode(term()) :: {:ok, :semantic | :visual} | {:error, String.t()}
+  def target_mode(%{"target_mode" => mode}), do: known_target_mode(mode)
+  def target_mode(%{"receipt" => %{"target_mode" => mode}}), do: known_target_mode(mode)
 
-  def mode(%{"mode" => other}),
-    do: {:error, "mode is not one protocol 13 sends: #{inspect(other)}"}
+  def target_mode(reply) when is_map(reply),
+    do:
+      {:error,
+       "the reply carries no target_mode: its action named no window, or it is not a " <>
+         "protocol-13 reply"}
 
-  def mode(reply) when is_map(reply),
-    do: {:error, "the reply carries no mode: it is not a protocol-13 select_target reply"}
+  def target_mode(other),
+    do: {:error, "a binding's mode is read from a reply or receipt map, not #{inspect(other)}"}
+
+  defp known_target_mode("semantic"), do: {:ok, :semantic}
+  defp known_target_mode("visual"), do: {:ok, :visual}
+
+  defp known_target_mode(other),
+    do: {:error, "target_mode is not one protocol 13 sends: #{inspect(other)}"}
 
   # Printable ASCII, 1 to 255 bytes: the helper sends null rather than an id outside
   # that, so one arriving here is a helper this library does not speak to.
@@ -697,7 +708,7 @@ defmodule Compux.Protocol do
   # in somebody's window is decided where it is bound.
   defp validate_action("select_target", params) do
     with {:ok, id} <- window_id(params),
-         {:ok, mode} <- target_mode(params, :required) do
+         {:ok, mode} <- mode_argument(params, :required) do
       {:ok, %{"action" => "select_target", "window_id" => id, "mode" => mode}}
     end
   end
@@ -755,7 +766,7 @@ defmodule Compux.Protocol do
   # display and hands out no region, so a display beside it is refused, not dropped.
   defp validate_action("windows", params) do
     with {:ok, display} <- opt_display(params),
-         {:ok, mode} <- target_mode(params, :optional) do
+         {:ok, mode} <- mode_argument(params, :optional) do
       if mode == "semantic" and display != nil do
         {:error, "a semantic windows listing names no display: it lists every display's windows"}
       else
@@ -1151,7 +1162,7 @@ defmodule Compux.Protocol do
 
   # v13: the mode a window is bound in, or listed for. Any value but the two is
   # refused rather than read as either.
-  defp target_mode(params, need) do
+  defp mode_argument(params, need) do
     case {Map.get(params, "mode"), need} do
       {mode, _need} when mode in @target_modes ->
         {:ok, mode}

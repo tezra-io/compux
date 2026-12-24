@@ -11,8 +11,8 @@ only (M86 L3, §1.2). The refusals only Linux answers are named here with the re
 
 Protocol 13 is M119's: every `windows` row and every `select_target` reply names the application that owns the
 window by what the owning process's code signature proves (§10.1), and `select_target` binds a window in the mode
-its caller names, by its controls alone or in its pixels too (§10.2). It adds `identity`, `mode`, `target_modes`
-and `target_mode`, and two refusals.
+its caller names, by its controls alone or in its pixels too (§10.2). It adds `identity`, the request argument
+`mode`, `target_modes`, and `target_mode` wherever a reply or receipt reports a binding's mode, and two refusals.
 
 Every example is one JSON line on the wire, shown wrapped. Envelope fields (`sidecar_generation`,
 `session_generation`, `authorization_generation`, `mutation_seq`, `deadline_ms`) are left out of the examples where
@@ -1028,7 +1028,7 @@ process's code signature proves, as `identity`, to every `windows` row and to th
  "observation_id":"7c1e-3",…}
 {"type":"response","request_id":"s1","ok":true,"target_id":"t1","target_generation":1,"window_id":4711,
  "app":"Calendar","title":"Calendar","identity":{"bundle_id":"com.apple.iCal","team_id":null,"apple":true},
- "mode":"visual","methods":["foreground_hid","ax"],"ax_binding":"bound","observation_id":"7c1e-4",…}
+ "target_mode":"visual","methods":["foreground_hid","ax"],"ax_binding":"bound","observation_id":"7c1e-4",…}
 ```
 
 The third window calls itself Calendar too, and its process proved nothing.
@@ -1102,11 +1102,12 @@ selection, which replaces the binding as any selection does.
 {"type":"request","request_id":"s1","action":"select_target","window_id":4711,"mode":"semantic"}
 {"type":"response","request_id":"s1","ok":true,"target_id":"t1","target_generation":1,"window_id":4711,
  "app":"Calendar","title":"Calendar","identity":{"bundle_id":"com.apple.iCal","team_id":null,"apple":true},
- "mode":"semantic","methods":["ax"],"ax_binding":"bound","children":[],…}
+ "target_mode":"semantic","methods":["ax"],"ax_binding":"bound","children":[],…}
 ```
 
-A visual selection answers as §10.1's does, with `"mode":"visual"` and its observation. `hello`'s
-`capabilities.target_modes` says which modes this session binds in:
+A visual selection answers as §10.1's does, with `"target_mode":"visual"` and its observation. The mode is named
+`mode` where a request asks for it and `target_mode` wherever a reply or receipt reports it, beside `target_id` and
+`target_generation`. `hello`'s `capabilities.target_modes` says which modes this session binds in:
 
 | Session | `target_modes` |
 |---|---|

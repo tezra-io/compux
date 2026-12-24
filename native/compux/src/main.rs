@@ -12676,7 +12676,7 @@ mod tests {
         let selected = session.serve(json!({
             "action": "select_target", "window_id": 20, "mode": "semantic"
         }));
-        assert_eq!(selected["mode"], json!("semantic"), "{selected}");
+        assert_eq!(selected["target_mode"], json!("semantic"), "{selected}");
         assert_eq!(selected["methods"], json!(["ax"]));
         assert_eq!(selected["ax_binding"], json!("bound"));
         assert_eq!(selected["children"], json!([]));

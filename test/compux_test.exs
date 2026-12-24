@@ -793,20 +793,37 @@ defmodule CompuxTest do
       assert :ok = Compux.stop(cu)
     end
 
-    # v13: a semantic selection answers its mode and `ax` alone, and no picture of
-    # the window; the handshake says which modes the helper binds in.
-    test "a semantic selection names its mode and carries no observation" do
+    # v13: a semantic selection answers its target_mode and `ax` alone, and no
+    # picture of the window; the receipt of an action naming the window says the
+    # same mode, and one naming none says none; the handshake says which modes the
+    # helper binds in.
+    test "a semantic selection names its target_mode and carries no observation" do
       assert {:ok, cu} = Compux.start(binary_path: @fake)
       assert Compux.info(cu).capabilities["target_modes"] == ["semantic", "visual"]
 
       assert {:ok, bound} = Compux.select_target(cu, 4711, :semantic)
-      assert Compux.Protocol.mode(bound) == {:ok, :semantic}
+      assert Compux.Protocol.target_mode(bound) == {:ok, :semantic}
       assert bound["methods"] == ["ax"]
       refute Map.has_key?(bound, "observation_id")
       refute Map.has_key?(bound, "data")
 
+      target = bound["target_id"]
+      assert {:ok, listed} = Compux.elements(cu, target_id: target)
+
+      assert {:ok, pressed} =
+               Compux.press(cu, "e1", observation_id: listed["observation_id"], target_id: target)
+
+      assert Compux.Protocol.target_mode(pressed) == {:ok, :semantic}
+
+      assert {:ok, at_display} = Compux.elements(cu)
+
+      assert {:ok, pressed} =
+               Compux.press(cu, "e1", observation_id: at_display["observation_id"])
+
+      assert {:error, _named_none} = Compux.Protocol.target_mode(pressed)
+
       assert {:ok, rebound} = Compux.select_target(cu, 4711, :visual)
-      assert Compux.Protocol.mode(rebound) == {:ok, :visual}
+      assert Compux.Protocol.target_mode(rebound) == {:ok, :visual}
       assert is_binary(rebound["observation_id"])
 
       assert :ok = Compux.stop(cu)
