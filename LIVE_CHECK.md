@@ -1647,24 +1647,26 @@ that badge's Stop even when the daemon cannot answer.
   the remedy is System Settings, Privacy & Security, Screen Recording, then a
   restart of the helper. `capture_unavailable` is a different fault and step 2
   says what to do about it.
-* `cx.py` from the slice-2 section drives everything below; it speaks protocol 11
-  and takes `select_target` like any other action. Keep ONE sidecar for a whole
-  step: a target is per process, and a second run of the script binds nothing the
-  first one bound.
+* `cx.py` from the slice-2 section, with `"protocol_version": 13` in its `hello`,
+  drives everything below and takes `select_target` like any other action. Every
+  `select_target` here names `"mode":"visual"`: one without a mode is
+  `invalid_argument` and binds nothing. Keep ONE sidecar for a whole step: a target
+  is per process, and a second run of the script binds nothing the first one bound.
 
 ## 1. The handshake says what this build can do (10 seconds, fails fastest)
 
 ```sh
 CX=/Users/sujshe/projects/compux/native/compux/target/release/compux
-printf '{"type":"request","request_id":"r1","action":"hello","protocol_version":11,"deadline_ms":10000}\n' \
+printf '{"type":"request","request_id":"r1","action":"hello","protocol_version":13,"deadline_ms":10000}\n' \
   | COMPUX_DISCLAIMED=1 "$CX" | python3 -m json.tool
 ```
 
-It must say `"protocol_version": 11`, and its `capabilities` must carry
-`"targets": true`, `"capture_methods": ["display", "window"]` and
-**`"indicator": "present"`**. `"missing"` means the badge is not beside the binary
-and every step below will refuse `control_surface_unavailable`; fix that before
-going on. `actions` must list `select_target` and `release_target`.
+It must say `"protocol_version": 13`, and its `capabilities` must carry
+`"targets": true`, a `"target_modes"` that names `"visual"`, `"capture_methods":
+["display", "window"]` and **`"indicator": "present"`**. `"missing"` means the
+badge is not beside the binary and every step below will refuse
+`control_surface_unavailable`; fix that before going on. `actions` must list
+`select_target` and `release_target`.
 
 ## 2. A window binds, and its first frame arrives
 
@@ -1681,10 +1683,13 @@ COMPUX_DISCLAIMED=1 python3 /tmp/cx.py "$CX"
 
 What to look at, in order:
 
-* the reply carries `target_id: "t1"`, the app and title you expect, `methods`,
-  and an `ax_binding`. **`"bound"` is what you want**: `ambiguous` means two of
-  the fixture's accessibility windows named its window id (note it), `unavailable`
-  means none did, or its id could not be read (note it — step 5 depends on it);
+* the reply carries `target_id: "t1"`, `"target_mode": "visual"`, the app and
+  title you expect, `"identity": null` (the fixture is built here, and a local
+  build's signature, ad hoc or none, proves nothing: PROTOCOL.md §10.1),
+  `methods`, and an `ax_binding`. **`"bound"` is what you want**: `ambiguous`
+  means two of the fixture's accessibility windows named its window id (note it),
+  `unavailable` means none did, or its id could not be read (note it — step 5
+  depends on it);
 * it carries a picture — `width`, `height`, `observation_id` — and those
   dimensions are the WINDOW's, not the display's. Decode the image and confirm it
   is the fixture window and nothing around it;
