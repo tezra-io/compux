@@ -304,6 +304,9 @@ the switch on is never touched.
 
 # Live check — held input is released on every path (M42 slice 2, R0)
 
+> Predates protocol 13: the steps' own `hello` lines say 11. `cx.py` below is kept
+> current, and every later section runs it.
+
 The unit tests prove the shape of this: for each of `left_click`, `left_click_drag`,
 `paste` and `key`, a refusal injected at **every** step of the sequence ends with
 nothing recorded as held and the clipboard as the user left it, the release order is
@@ -376,7 +379,7 @@ def recv():
     return reply
 
 send({"type": "request", "request_id": "r1", "action": "hello",
-      "protocol_version": 11, "deadline_ms": 10000})
+      "protocol_version": 13, "deadline_ms": 10000})
 hello = recv()
 print("hello   ", json.dumps(hello))
 
@@ -434,12 +437,13 @@ side.stdin.close()
 PYEOF
 ```
 
-`select_target` and `release_target` are ordinary actions to this script: send one
-and every later line may carry `"target_id": "t1"`, and the script then takes its
-screenshots and listings in that window rather than on the display.
+`select_target` and `release_target` are ordinary actions to this script: send one,
+naming its `mode`, and every later line may carry `"target_id": "t1"`, and the
+script then takes its screenshots and listings in that window rather than on the
+display.
 
 The first line it prints is always the handshake, and it must say
-`"protocol_version": 11`, with a `capabilities.observations` of
+`"protocol_version": 13`, with a `capabilities.observations` of
 `{"max": 3, "ttl_ms": 30000}`. If it does not, the binary is not the one you just
 built. Every `image` or `elements` line names the reply the action after it is
 aimed at. If that line reads `"ok": false`, the sidecar could not capture — the
@@ -1256,6 +1260,8 @@ hold; say which in the note.
 
 # Live check — one action with its check, settled, and timed (M42 slice 6)
 
+> Predates protocol 13: `cx.py` now says hello at 13, not the 10 below.
+
 **What this is for.** An action's check image used to be captured the instant the
 input left, with no wait for the application to react: a click on anything that
 repaints in more than a few milliseconds came back showing the screen BEFORE the
@@ -1612,7 +1618,7 @@ test can keep any of them: whether a covered window is really still captured,
 whether the badge really sits on the right window and really takes no focus,
 whether Stop on it really stops a drag when the daemon is suspended. The seams are
 proved without a screen (`window_server.rs`, `window_frames.rs`, `target.rs`,
-`indicator.rs` — 329 Rust tests); this is the half that needs a person.
+`indicator.rs`); this is the half that needs a person.
 
 Expected outcome in one line: with one window bound, the helper sees it even when
 something covers it, refuses to click through whatever is in front, shows the
@@ -1647,11 +1653,11 @@ that badge's Stop even when the daemon cannot answer.
   the remedy is System Settings, Privacy & Security, Screen Recording, then a
   restart of the helper. `capture_unavailable` is a different fault and step 2
   says what to do about it.
-* `cx.py` from the slice-2 section, with `"protocol_version": 13` in its `hello`,
-  drives everything below and takes `select_target` like any other action. Every
-  `select_target` here names `"mode":"visual"`: one without a mode is
-  `invalid_argument` and binds nothing. Keep ONE sidecar for a whole step: a target
-  is per process, and a second run of the script binds nothing the first one bound.
+* `cx.py` from the slice-2 section drives everything below and takes
+  `select_target` like any other action. Every `select_target` here names
+  `"mode":"visual"`: one without a mode is `invalid_argument` and binds nothing.
+  Keep ONE sidecar for a whole step: a target is per process, and a second run of
+  the script binds nothing the first one bound.
 
 ## 1. The handshake says what this build can do (10 seconds, fails fastest)
 
@@ -3316,9 +3322,9 @@ withdrawn and works again under the same `target_id` once it is back.
   say `"screen_capture": false` and `"input_control": true`.
 * **The fixture application** (`scripts/build_fixture_app.sh`, as in the slice-4
   section), running with `--state-file /tmp/fixture.json`, for step 4.
-* `cx.py` from the slice-2 section, with `"protocol_version": 13` in its `hello`.
-  Every `select_target` must now name `"mode"`: one without it is
-  `invalid_argument` and binds nothing. Keep ONE sidecar for the whole check.
+* `cx.py` from the slice-2 section. Every `select_target` must now name `"mode"`:
+  one without it is `invalid_argument` and binds nothing. Keep ONE sidecar for the
+  whole check.
 
 ## 1. The handshake (10 seconds, fails fastest)
 
