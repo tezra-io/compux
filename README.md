@@ -64,8 +64,9 @@ window's own coordinates:
 
 Bound `:semantic` (protocol 13, macOS), the window is worked in by its controls
 alone: nothing of it is captured, `elements` lists its controls with no points, and
-the verbs on a reference act on them. A screenshot, a click or a key on it is
-refused `visual_binding_required` rather than served from a picture. List with
+the verbs on a reference act on them. What it lists serves only requests that name
+its `target_id`. A screenshot, a click or a key on it is refused
+`visual_binding_required` rather than served from a picture. List with
 `Compux.windows(cu, mode: :semantic)` to choose one without reading a display;
 `hello`'s `capabilities["target_modes"]` says which modes the session offers. X11
 binds `:visual` only. `Compux.Protocol.target_mode/1` reads the mode back from the

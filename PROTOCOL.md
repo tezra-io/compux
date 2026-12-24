@@ -1131,7 +1131,9 @@ nothing it proves with a picture:
   answers. One that names nothing now (the window closed, whatever window has its id since) is
   `target_unavailable`, and so is a window whose id the window server now lists for another process. One that
   refuses or does not answer in time is `ax_binding_unavailable`: the Accessibility grant was withdrawn, or the
-  application is not responding. Nothing revives a binding; select again.
+  application is not responding. Every request proves the binding again, so that refusal lasts as long as its
+  cause: once the grant is back or the application answers again, the same `target_id` works again. A closed
+  window, or an id another process's window has now, is gone for good; select again.
 - **Who owns it.** The `identity` is read again from the bound process, as §10.1 says and within its limits: the
   request's deadline cuts the wait short, and a Stop ends it, the selection refused `cancelled` with nothing bound.
 - **The person sees it, and can stop it.** The badge is over the window, and a mutation is refused
@@ -1144,7 +1146,10 @@ nothing it proves with a picture:
 | Request | `semantic` | `visual` |
 |---|---|---|
 | `elements` without a `region`, `wait_for`, the verbs on a reference (§4), `type` with `element_ref`, checks `none` and `semantic` (with `until` or without) | yes; no row it lists carries `bounds`, `x` or `y`, whatever `observation_id` the request names, and no control is left out for having no point | yes |
-| `screenshot`, `wait_for_change`, the clicks, `mouse_move`, `left_click_drag`, `scroll` (at a point or by `element_ref`), `key`, `paste`, `type` without `element_ref`, `inspect`, an `image` check, an `elements` `region` | `visual_binding_required`, nothing captured or sent | yes |
+| `screenshot`, the clicks, `mouse_move`, `left_click_drag`, `scroll` (at a point or by `element_ref`), `key`, `paste`, `type` without `element_ref`, `inspect`, an `image` check, an `elements` `region`, and any other action that takes a `target_id` | `visual_binding_required`, nothing captured or sent | yes |
+
+`wait_for_change`, `wait` and `windows` take no `target_id` in either mode: one that names a binding is
+`unknown_field`, before the binding is looked at.
 
 A request on a semantic binding is never served by starting a capture and never moves the pointer in place of a
 verb: the refusal names what needed a picture, and says to work by control or select the window again with mode

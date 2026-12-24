@@ -3275,3 +3275,145 @@ sitting reaches the server or this computer's own summarizer.
   application there is counted, never read (step 3's editor, if it is a GTK 4 one,
   says its fields' counts only). A GTK 4.20 desktop reads them.
 
+---
+
+# Live check — one window, bound semantic (M119, protocol 13)
+
+A semantic binding promises things about somebody else's window that no unit test
+can keep: that `select_target` finds the one accessibility window of a real
+application that is the window bound, that nothing of the window is ever captured,
+and that a withdrawn Accessibility grant is said as such rather than read as a
+window that closed. The seams are proved without a screen (`target.rs`, `main.rs`,
+`wire.rs`); this is the half that needs a person.
+
+Expected outcome in one line: a window bound `"mode":"semantic"` is listed by its
+controls with no points, refuses everything that needs a picture or the pointer,
+captures nothing at any step, and says `ax_binding_unavailable` while the grant is
+withdrawn and works again under the same `target_id` once it is back.
+
+> **Step 4 ACTS ON A REAL APPLICATION** through the accessibility API (a press).
+> Nothing here moves the pointer, types, or starts a capture, but nothing here may
+> be run by an agent either. Run it yourself, at the machine, with nothing
+> confidential on screen.
+
+## 0. Preconditions
+
+* **Build both halves**, as the bound-window check above says: the helper with
+  `cargo build --release`, and `compux-indicator` beside it (`hello` says
+  `"indicator": "present"`).
+* **Accessibility on the launching terminal**, with `COMPUX_DISCLAIMED=1` as in
+  every section. Step 5 takes it away and gives it back.
+* **Screen Recording: note whether the terminal has it.** How a semantic selection
+  matches the window to its accessibility window is still being decided, and one of
+  the ways it may go needs Screen Recording for the window's title. Record the
+  grant beside every row of step 2, so the row can be read whichever way that goes.
+* **The fixture application** (`scripts/build_fixture_app.sh`, as in the slice-4
+  section), running with `--state-file /tmp/fixture.json`, for step 4.
+* `cx.py` from the slice-2 section, with `"protocol_version": 13` in its `hello`.
+  Every `select_target` must now name `"mode"`: one without it is
+  `invalid_argument` and binds nothing. Keep ONE sidecar for the whole check.
+
+## 1. The handshake (10 seconds, fails fastest)
+
+The first line must say `"protocol_version": 13`, and `capabilities` must carry
+`"target_modes": ["semantic", "visual"]` and `"indicator": "present"`.
+
+## 2. The window match, on real applications (no input)
+
+For each application below that this Mac has, bring one of its windows forward and
+run, on the same sidecar:
+
+```sh
+COMPUX_DISCLAIMED=1 python3 /tmp/cx.py "$CX"
+{"action":"windows","mode":"semantic"}
+#   ... read the window's `id`, then:
+{"action":"select_target","window_id":<id>,"mode":"semantic"}
+{"action":"elements","target_id":"<the target_id it answered>"}
+{"action":"release_target"}
+```
+
+The applications: the fixture app, TextEdit with a saved document, Finder, Safari
+or Chrome, System Settings, an Electron application (VS Code or Slack), a window
+whose title is empty, and two windows of one application with the same title (two
+untitled TextEdit documents).
+
+For each, write down one row: the application, whether the terminal held Screen
+Recording, and what the selection answered.
+
+* **Bound** is `"target_mode": "semantic"`, `"methods": ["ax"]`,
+  `"ax_binding": "bound"`, no `observation_id` and no `data`; the badge comes up on
+  the window. Its `elements` rows carry no `x`, `y` or `bounds`, and every control
+  you can see is listed.
+* **Refused** is `ax_binding_unavailable`, nothing bound and no badge. Copy its
+  `detail` into the row: it says whether no accessibility window matched or
+  several did.
+
+The `windows` listing itself has no `region` on any row and no `observation_id`.
+At no point in this step, or any later one, may macOS show its screen-recording
+indicator in the menu bar or ask for Screen Recording. If it does, stop: a
+semantic binding captured something, and that is the defect this check exists to
+find.
+
+## 3. Nothing needs a picture (no input)
+
+Bind the fixture app's window semantic again, then:
+
+```sh
+{"action":"screenshot","target_id":"t1"}
+{"action":"left_click","target_id":"t1","element_ref":"e1"}
+{"action":"key","target_id":"t1","chord":"cmd+s"}
+```
+
+Each is refused `visual_binding_required` with a detail that says to work by
+control or select the window again with mode visual. The click and the key carry a
+receipt that says `"dispatch": "not_sent"` and `"target_mode": "semantic"`; the
+screenshot, which sends nothing, carries none. The pointer does not move and
+nothing is typed.
+
+## 4. A press, by name (ACTS ON THE FIXTURE)
+
+```sh
+{"action":"press","target_id":"t1","element_ref":"<the fixture button's reference>"}
+```
+
+`/tmp/fixture.json` records the press. The receipt says `"input_method": "ax"`
+and `"target_mode": "semantic"`, and the pointer did not move.
+
+## 5. The grant withdrawn, and given back (no input)
+
+With the fixture window still bound, turn the launching terminal off in System
+Settings, Privacy & Security, Accessibility, and on the same sidecar:
+
+```sh
+{"action":"elements","target_id":"t1"}
+```
+
+It must be refused **`ax_binding_unavailable`**, never `target_unavailable`: the
+window did not close. The detail says the accessibility window "refused to
+answer" or "did not answer in time" and names the Accessibility grant. Write down
+which, and whether it came at once or after a wait.
+
+Turn the terminal back on and send the same line. The same `target_id` must work
+again, because every request proves the binding afresh. If it still refuses until
+the helper is restarted, write that down: whether a grant given back reaches a
+running helper is part of what this step records.
+
+## 6. A hung application, a minimized window, a closed one (no input)
+
+* `kill -STOP <the fixture's pid>`, then `{"action":"elements","target_id":"t1"}`:
+  `ax_binding_unavailable`, "did not answer in time". `kill -CONT` it and send the
+  line again: it works under the same `target_id`.
+* Minimize the fixture window: `target_minimized`. Bring it back: it works again.
+* Close the fixture window: `target_unavailable`, and the detail says it was
+  closed. Only a new `select_target` binds again.
+
+## 7. What this check still cannot prove
+
+* **Every application.** Step 2 is a sample. An application whose accessibility
+  windows do not carry the window server's title or frame refuses to bind, and
+  only a row in step 2 finds it.
+* **The match itself, as it will be.** The way a window is matched to its
+  accessibility window is open; when it changes, step 2 is run again and its rows
+  compared with these.
+* **An application that hangs for longer than the accessibility timeout and then
+  answers late.** Step 6 resumes it at once.
