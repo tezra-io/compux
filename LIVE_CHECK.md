@@ -3518,28 +3518,29 @@ Give the terminal Screen Recording back now if step 0 took it away.
 
 # Live check — waits woken by accessibility notifications (M119, change 8)
 
-On macOS a condition wait now subscribes to the application's accessibility
-notifications for as long as it waits, and looks 25 ms after one arrives, never within
-100 ms of its last look. Between notifications it looks every 250 ms where it used to
-look every 100 ms, but only for a kind of condition whose every change has a
-notification (`value`, `window_title`, `menu_open`); every other kind still looks every
-100 ms (PROTOCOL.md §5.1). The schedule is proved in scripted time (`semantic.rs`): a
+On macOS a wait on a condition whose every change has a notification (`value`,
+`window_title`, `menu_open`) now subscribes to the application's accessibility
+notifications for as long as it waits, looks 25 ms after one arrives, never within 100
+ms of its last look, and between notifications looks every 250 ms where it used to
+look every 100 ms. Every other kind subscribes to nothing and looks every 100 ms, as
+before (PROTOCOL.md §5.1). The schedule is proved in scripted time (`semantic.rs`): a
 quiet five-second wait on an announced kind looks 21 times where the poll looks 51, an
 announced change is read 25 ms after its announcement, a change nothing announces is
-still found by the 250 ms tick, a wait on any other kind (`enabled`, `appears`) finds a
-change at worst 100 ms after it as the poll did, a burst is one look, a storm never
-looks more often than the poll, the last look is at the deadline, and the watch is
-unsubscribed on every way out of a wait. The run loop half
-is proved without an accessibility call (`ax.rs`). What no test here can prove is what
-real applications post and what that buys in real time, CPU and wakeups. **Nothing
-has been measured yet: no number in this branch is a claim until this section has
-been run.**
+still found by the 250 ms tick, a wait on any other kind (`enabled`, `appears`) sends
+no message the poll did not, cannot be refused for a subscription and finds a change
+at worst 100 ms after it as the poll did, a burst is one look, a storm never looks
+more often than the poll, the last look is at the deadline, and the watch is
+unsubscribed on every way out of a wait. The run loop half is proved without an
+accessibility call (`ax.rs`). What no test here can prove is what real applications
+post and what that buys in real time, CPU and wakeups. **Nothing has been measured
+yet: no number in this branch is a claim until this section has been run.**
 
 Expected outcome in one line: on one Mac against one fixture, with the builds
 alternated, the candidate answers an announced retitle sooner than the baseline (p50
 and p95) and in fewer looks, answers `appears` and `enabled` as the baseline does, in
-as many looks, and refuses a wait it cannot subscribe for where the baseline waits out
-its timeout.
+as many looks, and refuses a `window_title` wait it cannot subscribe for, where the
+baseline waits out its timeout, while it answers an `appears` wait on the same
+application as the baseline does.
 
 > **Nothing here sends input to an application.** Step 2 points a Safari tab at a page
 > through AppleScript, and step 5 stops Safari and takes a grant away. Agents never run
@@ -3662,7 +3663,7 @@ def report(name, rows):
           % (name, len(valid), len(rows) - len(valid), statistics.median(late), p95,
              late[-1], statistics.mean(looks)))
 
-QUIET = [{"kind": "window_title", "contains": "never-shown"},
+NEVER = [{"kind": "window_title", "contains": "never-shown"},
          {"kind": "appears", "role": "button", "name": "never-shown"}]
 
 def quiet(sidecar, until):
@@ -3685,7 +3686,7 @@ if KIND == "quiet":
     for _ in range(3):
         for name in order:
             print(name)
-            for until in QUIET:
+            for until in NEVER:
                 quiet(sides[name], until)
         order.reverse()
     sys.exit(0)
@@ -3694,11 +3695,13 @@ if KIND == "refused":
     time.sleep(0.5)
     named = {name: side.call({"action": "elements"})["observation_id"] for name, side in sides.items()}
     input("Listed. Now withdraw the grant or stop Safari, then press return within 25 s: ")
-    for name, side in sides.items():
-        started = now_ms()
-        reply = side.call({"action": "wait_for", "observation_id": named[name],
-                           "until": {"kind": "window_title", "contains": "never-shown", "timeout_ms": 3000}})
-        print("%-9s after %.0f ms: %s" % (name, now_ms() - started, json.dumps(reply)))
+    for until in NEVER:
+        for name, side in sides.items():
+            started = now_ms()
+            reply = side.call({"action": "wait_for", "observation_id": named[name],
+                               "until": dict(until, timeout_ms=3000)})
+            print("%-9s %-12s after %.0f ms: %s"
+                  % (name, until["kind"], now_ms() - started, json.dumps(reply)))
     sys.exit(0)
 rows = {name: [] for name in BUILDS}
 cold = {}
@@ -3778,20 +3781,28 @@ most of the wakeups.
 COMPUX_DISCLAIMED=1 python3 /tmp/waitbench.py /tmp/compux-baseline /tmp/compux-candidate refused
 ```
 
-Run it twice. Each time the script lists Safari with both builds and stops:
+Run it twice. Each time the script lists Safari with both builds and stops, then sends
+each build a `window_title` wait, which subscribes, and an `appears` wait, which does
+not:
 
 * **First run:** turn the launching terminal off in System Settings, Privacy &
-  Security, Accessibility, then press return. The candidate must answer at once,
-  `ok: false`, `ax_action_failed`, the detail naming the AXError (expected `-25211`)
-  and the notification, when it was a subscription that was refused. Write down what the baseline answers in its 3 s. Turn the
+  Security, Accessibility, then press return. On the `window_title` wait the candidate
+  must answer at once, `ok: false`, `ax_action_failed`, the detail naming the AXError
+  (expected `-25211`) and the call or notification it failed on (`AXObserverCreate`
+  or one of the twelve). Write down what the baseline answers in its 3 s. Turn the
   terminal back on.
 * **Second run:** in another terminal `kill -STOP $(pgrep -x Safari)`, press return,
-  and once both have answered `kill -CONT $(pgrep -x Safari)`. The candidate must
-  answer `ax_timed_out` after about 250 ms, the detail naming a notification and
-  AXError `-25204`. Write down what the baseline answers and after how long.
+  and once both builds have answered both waits `kill -CONT $(pgrep -x Safari)`. On
+  the `window_title` wait the candidate must answer `ax_timed_out` after about 250 ms,
+  the detail naming a notification and AXError `-25204`. Write down what the baseline
+  answers and after how long.
 
-A candidate that answers either case `ok: true` has quietly waited without its
-watch, which this change exists never to do: that is a failure of the check.
+In both runs the `appears` wait subscribes to nothing, so the candidate must answer it
+as the baseline does: the same reply, after about as long. A candidate that answers
+the `window_title` wait `ok: true` has quietly waited without its watch, which this
+change exists never to do; one that refuses the `appears` wait, or answers it
+otherwise than the baseline, subscribed where it must not. Either is a failure of the
+check.
 
 ## 6. What this check still cannot prove
 

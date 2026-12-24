@@ -11852,10 +11852,11 @@ mod tests {
         assert!(app.performed().is_empty());
     }
 
-    // A wait that cannot watch the application (M119) ends with why, in the code an
-    // accessibility message that failed carries, before it reads anything; it never
-    // looks at the poll instead. After an input, the receipt still says the input
-    // went out.
+    // A wait on an announced kind that cannot watch the application (M119) ends
+    // with why, in the code an accessibility message that failed carries, before it
+    // reads anything; it never looks at the poll instead. After an input, the
+    // receipt still says the input went out. A wait on any other kind subscribes to
+    // nothing, so the same application answers it as it always did.
     #[test]
     fn a_wait_that_cannot_watch_the_application_says_why() {
         let gate = Gate::new("boot-1".to_string(), StepClock::new());
@@ -11869,18 +11870,22 @@ mod tests {
             ..ax::Announcing::default()
         }));
         app.announces(&script);
-        let never = || {
-            Box::new(
-                semantic::parse_until(&json!({"kind": "appears", "name": "Never"}), true)
-                    .expect("a condition"),
-            )
+        let until = |condition: Value| {
+            Box::new(semantic::parse_until(&condition, true).expect("a condition"))
+        };
+        let waiting_for = |condition: Value| {
+            let mut waiting = running("wait_for", None);
+            waiting.observation_id = Some(observation.id.clone());
+            waiting.until = Some(until(condition));
+            waiting
         };
 
         let walks = app.walks();
-        let mut waiting = running("wait_for", None);
-        waiting.observation_id = Some(observation.id.clone());
-        waiting.until = Some(never());
-        let refused = served(&waiting, &gate, &mut worker);
+        let refused = served(
+            &waiting_for(json!({"kind": "menu_open"})),
+            &gate,
+            &mut worker,
+        );
         assert_eq!(refused["error"], json!("ax_action_failed"), "{refused}");
         let detail = refused["detail"].as_str().unwrap_or_default();
         assert!(
@@ -11891,10 +11896,21 @@ mod tests {
 
         let mut typing = verb_at("type", &observation, "e2", json!({"text": "!"}));
         typing.check = wire::Check::Semantic;
-        typing.until = Some(never());
+        typing.until = Some(until(json!({"kind": "window_title", "contains": "Never"})));
         let typed = served(&typing, &gate, &mut worker);
         assert_eq!(typed["error"], json!("ax_action_failed"), "{typed}");
         assert_eq!(typed["receipt"]["dispatch"], json!("sent"));
+
+        let polled = served(
+            &waiting_for(json!({"kind": "appears", "name": "Never", "timeout_ms": 300})),
+            &gate,
+            &mut worker,
+        );
+        assert_eq!(polled["ok"], json!(true), "{polled}");
+        assert_eq!(
+            (&polled["met"], &polled["looks"]),
+            (&json!(false), &json!(4))
+        );
     }
 
     // A met wait for something to appear lists what matched, with references in a

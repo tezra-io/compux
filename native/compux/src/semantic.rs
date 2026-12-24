@@ -8,10 +8,11 @@
 //! ever turns a refused verb into a click.
 //!
 //! A wait never sends input: [`wait`] looks at the tree, each look bounded by the
-//! walk's own budget, until a [`Condition`] holds or its timeout passes. Between
-//! looks it parks on the application's announcements where the platform has them
-//! (M119), and a tick looks for what nothing announced: the poll, for a condition
-//! that reads anything no notification announces.
+//! walk's own budget, until a [`Condition`] holds or its timeout passes. A wait on
+//! a condition whose every change is announced parks between looks on the
+//! application's announcements, where the platform has them (M119), and a tick
+//! looks for what went unannounced; any other wait subscribes to nothing and looks
+//! at the poll.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,8 +20,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use crate::ax::{
-    Ax, Elements, Entry, Expander, Facts, Focus, Frame, Handle, Retained, Route, Unread, Watch,
-    Write, PRESS, SCROLL_TO_VISIBLE,
+    Ax, Elements, Entry, Expander, Facts, Focus, Frame, Handle, Retained, Route, Unread, Unwatched,
+    Watch, Write, PRESS, SCROLL_TO_VISIBLE,
 };
 use crate::gate::{Clock, Gate, Phase, CHECKPOINT_MS};
 use crate::roles;
@@ -32,12 +33,12 @@ use crate::wire::{Effect, Failure};
 /// closest together two looks ever come.
 pub const POLL_MS: u64 = 100;
 
-/// The longest a wait goes between two looks when the application announces its
-/// changes (M119) and everything its condition reads is announced
-/// ([`Condition::announced`]): the latency, at worst, of an announcement the
-/// application did not post. A quiet five-second wait reads 21 times at this tick
-/// and 51 at the poll; 500 ms would read 11, but a missed announcement would then
-/// cost twice as long.
+/// The longest a wait goes between two looks when it watches an application that
+/// announces its changes (M119), which only a wait on a condition whose every
+/// change is announced does ([`Condition::announced`]): the latency, at worst, of
+/// an announcement the application did not post. A quiet five-second wait reads
+/// 21 times at this tick and 51 at the poll; 500 ms would read 11, but a missed
+/// announcement would then cost twice as long.
 const TICK_MS: u64 = 250;
 
 /// How long after the first announcement the look it brings comes, so a burst of
@@ -821,11 +822,13 @@ impl Condition {
     }
 
     /// Whether everything a look at it reads has a notification that announces its
-    /// change (M119), the only case its wait may go a tick between looks; any other
-    /// waits at the poll, which is as long as a change nothing announces waited
-    /// before there were watches. A change that only makes it fail to hold, such as
-    /// a control that went, needs no announcement. Decided here, for every kind,
-    /// from the notifications a macOS watch subscribes to:
+    /// change (M119): the only case its wait subscribes to the application's
+    /// notifications and goes a tick between looks. Any other subscribes to nothing
+    /// and waits at the poll, exactly as every wait did before there were watches:
+    /// no announcement could bring its look sooner, since no two looks come within
+    /// [`POLL_MS`]. A change that only makes it fail to hold, such as a control that
+    /// went, needs no announcement. Decided here, for every kind, from the
+    /// notifications a macOS watch subscribes to:
     ///
     /// | kind | what can make it hold | announced |
     /// |---|---|---|
@@ -1193,11 +1196,10 @@ pub struct Waited {
 /// ends it at once (`cancelled`). It never sends input.
 ///
 /// Between two looks it parks on `watch`: the next look comes a tick after the
-/// last began, `TICK_MS` where the application announces its changes and
-/// everything the condition reads is `announced` ([`Condition::announced`]),
-/// [`POLL_MS`] otherwise, or sooner after an announcement, and the last at the
-/// deadline. An announcement only brings a look forward: only a look says whether
-/// the condition holds.
+/// last began, `TICK_MS` where the watch hears the application announce its
+/// changes and [`POLL_MS`] where it hears nothing, or sooner after an
+/// announcement, and the last at the deadline. An announcement only brings a look
+/// forward: only a look says whether the condition holds.
 ///
 /// A look that is slow counts against the timeout: the park after it is what is
 /// left of its tick, so a wait never runs a full tick on top of a long look.
@@ -1205,16 +1207,11 @@ pub fn wait(
     gate: &Gate,
     timeout_ms: u64,
     watch: &mut dyn Watch,
-    announced: bool,
     mut look: impl FnMut(u64) -> Result<Seen, Failure>,
 ) -> Result<Waited, Failure> {
     let started = gate.now_ms();
     let deadline = started.saturating_add(timeout_ms);
-    let tick_ms = if announced && watch.announces() {
-        TICK_MS
-    } else {
-        POLL_MS
-    };
+    let tick_ms = if watch.announces() { TICK_MS } else { POLL_MS };
     let most = timeout_ms / POLL_MS + 1;
     let mut looks = 0;
     loop {
@@ -1304,20 +1301,25 @@ pub fn held_before(
 /// before the request's cutoff, whichever is less; each look's walk is held to the
 /// cutoff too. `true` beside the answer when the cutoff is what ended it.
 ///
-/// The application is watched from before the first look until the wait ends,
-/// however it ends. A watch that cannot subscribe ends the wait before anything
-/// is read, and says why.
+/// A condition whose every change is announced ([`Condition::announced`]) has the
+/// application watched from before its first look until the wait ends, however it
+/// ends, and a watch that cannot subscribe ends the wait before anything is read,
+/// and says why. Any other subscribes to nothing, so no subscription can refuse
+/// it, and looks at the poll.
 pub fn wait_until(
     gate: &Gate,
     at: &Looking<'_>,
     until: &Until,
     cutoff_ms: Option<u64>,
 ) -> Result<(Waited, bool), Failure> {
-    let mut watch = at.ax.watch(at.scene.pid).map_err(crate::ax_failure)?;
+    let mut watch: Box<dyn Watch> = if until.condition.announced() {
+        at.ax.watch(at.scene.pid).map_err(crate::ax_failure)?
+    } else {
+        Box::new(Unwatched)
+    };
     let cutoff = cutoff_ms.unwrap_or(u64::MAX);
     let timeout_ms = until.timeout_ms.min(cutoff.saturating_sub(gate.now_ms()));
-    let announced = until.condition.announced();
-    let waited = wait(gate, timeout_ms, watch.as_mut(), announced, |deadline| {
+    let waited = wait(gate, timeout_ms, watch.as_mut(), |deadline| {
         look(at, &until.condition, deadline.min(cutoff))
     })?;
     let cut = !waited.met && timeout_ms < until.timeout_ms;
@@ -2383,7 +2385,7 @@ mod tests {
             named: None,
             clock: &clock,
         };
-        let waited = wait(&test_gate(), 500, &mut Unwatched, false, |deadline| {
+        let waited = wait(&test_gate(), 500, &mut Unwatched, |deadline| {
             look(&at, &Condition::MenuOpen, deadline)
         })
         .expect("a wait");
@@ -2400,7 +2402,7 @@ mod tests {
             named: None,
             clock: &clock,
         };
-        let waited = wait(&test_gate(), 500, &mut Unwatched, false, |deadline| {
+        let waited = wait(&test_gate(), 500, &mut Unwatched, |deadline| {
             look(&at, &Condition::MenuOpen, deadline)
         })
         .expect("a wait");
@@ -2902,26 +2904,18 @@ mod tests {
             timeout_ms: 300,
         };
 
-        let waited = wait(
-            &test_gate(),
-            gone.timeout_ms,
-            &mut Unwatched,
-            false,
-            |_deadline| look(&at, &gone.condition, 0),
-        )
+        let waited = wait(&test_gate(), gone.timeout_ms, &mut Unwatched, |_deadline| {
+            look(&at, &gone.condition, 0)
+        })
         .expect("a wait");
 
         assert!(!waited.met);
         assert_eq!(waited.truncated, Some("time"));
         assert!(!held_before(&at, &gone, 0, Some(0)).expect("a look"));
 
-        let whole = wait(
-            &test_gate(),
-            gone.timeout_ms,
-            &mut Unwatched,
-            false,
-            |deadline| look(&at, &gone.condition, deadline),
-        )
+        let whole = wait(&test_gate(), gone.timeout_ms, &mut Unwatched, |deadline| {
+            look(&at, &gone.condition, deadline)
+        })
         .expect("a wait");
         assert!(whole.met);
         assert_eq!(whole.truncated, None);
@@ -3025,7 +3019,7 @@ mod tests {
     fn a_wait_that_is_met_says_how_many_looks_it_took() {
         let gate = test_gate();
         let mut seen = 0;
-        let waited = wait(&gate, 5_000, &mut Unwatched, false, |_deadline| {
+        let waited = wait(&gate, 5_000, &mut Unwatched, |_deadline| {
             seen += 1;
             Ok(if seen == 3 {
                 Seen::Holds(None)
@@ -3045,7 +3039,7 @@ mod tests {
     fn a_wait_that_is_not_met_stops_at_its_timeout_with_a_bounded_number_of_looks() {
         let gate = test_gate();
         let mut seen = 0;
-        let waited = wait(&gate, 1_000, &mut Unwatched, false, |_deadline| {
+        let waited = wait(&gate, 1_000, &mut Unwatched, |_deadline| {
             seen += 1;
             Ok(Seen::Not)
         })
@@ -3063,7 +3057,7 @@ mod tests {
     fn a_slow_look_counts_against_the_timeout() {
         let clock = Arc::new(TestClock { ms: Mutex::new(0) });
         let gate = Gate::new("boot-test".to_string(), clock.clone());
-        let waited = wait(&gate, 1_000, &mut Unwatched, false, |_deadline| {
+        let waited = wait(&gate, 1_000, &mut Unwatched, |_deadline| {
             clock.sleep(400);
             Ok(Seen::Not)
         })
@@ -3078,7 +3072,7 @@ mod tests {
     fn each_look_is_bounded_by_the_walks_budget() {
         let gate = test_gate();
         let mut deadlines = Vec::new();
-        wait(&gate, 200, &mut Unwatched, false, |deadline| {
+        wait(&gate, 200, &mut Unwatched, |deadline| {
             deadlines.push(deadline);
             Ok(Seen::Not)
         })
@@ -3091,7 +3085,7 @@ mod tests {
     #[test]
     fn a_pause_ends_a_wait_at_once() {
         let gate = test_gate();
-        let waited = wait(&gate, 5_000, &mut Unwatched, false, |_deadline| {
+        let waited = wait(&gate, 5_000, &mut Unwatched, |_deadline| {
             gate.control(ControlAction::Pause, None);
             Ok(Seen::Not)
         });
@@ -3120,7 +3114,7 @@ mod tests {
             scope: None,
         };
 
-        let waited = wait(&gate, 500, &mut Unwatched, false, |deadline| {
+        let waited = wait(&gate, 500, &mut Unwatched, |deadline| {
             look(&at, &never, deadline)
         })
         .expect("a wait");
@@ -3165,7 +3159,7 @@ mod tests {
     ) -> (Waited, u64) {
         let (clock, gate) = clocked();
         let mut watch = Announcing::watch(script).expect("subscribed");
-        let waited = wait(&gate, timeout_ms, watch.as_mut(), true, |_deadline| {
+        let waited = wait(&gate, timeout_ms, watch.as_mut(), |_deadline| {
             Ok(match holds_from {
                 Some(from) if clock.now_ms() >= from => Seen::Holds(None),
                 _ => Seen::Not,
@@ -3276,7 +3270,7 @@ mod tests {
         let (clock, gate) = clocked();
         let mut watch = Announcing::watch(&announcing(&storm)).expect("subscribed");
         let mut looked = Vec::new();
-        let waited = wait(&gate, 2_000, watch.as_mut(), true, |_deadline| {
+        let waited = wait(&gate, 2_000, watch.as_mut(), |_deadline| {
             looked.push(clock.now_ms());
             Ok(Seen::Not)
         })
@@ -3322,7 +3316,7 @@ mod tests {
         let (_clock, gate) = clocked();
         let heard = announcing(&[130, 260, 390, 400, 700]);
         let mut watch = Announcing::watch(&heard).expect("subscribed");
-        let waited = wait(&gate, 1_000, watch.as_mut(), true, |_deadline| {
+        let waited = wait(&gate, 1_000, watch.as_mut(), |_deadline| {
             Ok(Seen::Unproven("nodes"))
         })
         .expect("a wait");
@@ -3348,8 +3342,14 @@ mod tests {
         }
     }
 
-    /// A wait on the scene, as the worker runs one: watched from before its first
-    /// look, on the gate's clock.
+    fn title_has(text: &str) -> Condition {
+        Condition::WindowTitle {
+            contains: text.to_string(),
+            scope: None,
+        }
+    }
+
+    /// A wait on the scene, as the worker runs one, on the gate's clock.
     fn watched(
         ax: &Rc<dyn Ax>,
         scene: Scene,
@@ -3366,17 +3366,79 @@ mod tests {
         wait_until(gate, &at, until, None)
     }
 
+    /// What one wait came to, as a test sets it beside another.
+    #[derive(Debug, PartialEq)]
+    struct Ran {
+        met: bool,
+        looks: u64,
+        answered: u64,
+        messages: u64,
+        /// Watches made, and how many of them are subscribed still.
+        watches: (usize, usize),
+    }
+
+    /// A wait for `condition`, read in the desktop's listing. Save is disabled and
+    /// named Later, and the field reads ada, until the first read at or after
+    /// 1001, just after the look at 1000; from then on Save is enabled and named
+    /// Save, and the field reads bob. `script` is what the application announces;
+    /// `None` is one with nothing to subscribe to, as every application was to a
+    /// wait before there were watches.
+    fn changed_after_1000(
+        condition: &Condition,
+        script: Option<Announcing>,
+    ) -> Result<Ran, Failure> {
+        let (recorder, ax) = platform(desktop());
+        let named = listing_of(&ax, &recorder);
+        recorder.change(1, |save| {
+            save.enabled = false;
+            save.label = Some("Later".to_string());
+        });
+        let (clock, gate) = clocked();
+        recorder.changes_at(1_001, clock.clone(), 1, |save| {
+            save.enabled = true;
+            save.label = Some("Save".to_string());
+        });
+        recorder.changes_at(1_001, clock.clone(), 4, |name| {
+            name.value = Some("bob".to_string());
+        });
+        let script = script.map(|script| Rc::new(RefCell::new(script)));
+        if let Some(script) = &script {
+            recorder.announces(script);
+        }
+        let before = recorder.messages();
+        let at = Looking {
+            ax: &ax,
+            scene: app_scene(),
+            named: Some(&named),
+            clock: clock.as_ref(),
+        };
+
+        let (waited, _cut) = wait_until(&gate, &at, &waiting_for(condition.clone(), 5_000), None)?;
+
+        let watches = script.map_or((0, 0), |script| {
+            let script = script.borrow();
+            (script.made, script.subscribed)
+        });
+        Ok(Ran {
+            met: waited.met,
+            looks: waited.looks,
+            answered: clock.now_ms(),
+            messages: recorder.messages() - before,
+            watches,
+        })
+    }
+
     // The watch subscribes before the first look: a change that lands while it
     // subscribes, which nothing announces, is read by that look. It unsubscribes
     // once the wait is met.
     #[test]
     fn a_wait_subscribes_before_its_first_look_and_unsubscribes_once_met() {
         let (recorder, ax) = platform(desktop());
-        recorder.change(1, |save| save.label = Some("Later".to_string()));
+        recorder.focuses(Some(0), None);
         let heard = announcing(&[]);
         let landing = recorder.clone();
         heard.borrow_mut().during_subscription = Some(Box::new(move || {
-            landing.change(1, |save| save.label = Some("Save".to_string()));
+            landing.change(0, |window| window.label = Some("Ready".to_string()));
         }));
         recorder.announces(&heard);
         let (_clock, gate) = clocked();
@@ -3384,7 +3446,7 @@ mod tests {
         let (waited, cut) = watched(
             &ax,
             app_scene(),
-            &waiting_for(appears("Save"), 5_000),
+            &waiting_for(title_has("Ready"), 5_000),
             &gate,
         )
         .expect("a wait");
@@ -3394,8 +3456,7 @@ mod tests {
         assert_eq!((heard.borrow().made, heard.borrow().subscribed), (1, 0));
     }
 
-    // The deadline ends the wait with its last look, and unsubscribes. A control's
-    // name may change unannounced, so a wait for one to appear looks at the poll.
+    // The deadline ends the wait with its last look, and unsubscribes.
     #[test]
     fn a_wait_its_deadline_ends_unsubscribes() {
         let (recorder, ax) = platform(desktop());
@@ -3406,19 +3467,20 @@ mod tests {
         let (waited, cut) = watched(
             &ax,
             app_scene(),
-            &waiting_for(appears("Never"), 1_000),
+            &waiting_for(title_has("Never"), 1_000),
             &gate,
         )
         .expect("a wait");
 
         assert!(!waited.met && !cut);
-        assert_eq!((waited.looks, clock.now_ms()), (11, 1_000));
+        assert_eq!((waited.looks, clock.now_ms()), (5, 1_000));
         assert_eq!((heard.borrow().made, heard.borrow().subscribed), (1, 0));
     }
 
-    // Whether a wait may go a tick between its looks is decided by its kind, in one
-    // place: only where every change a look reads is announced. A new kind does not
-    // compile until it is classified there, and has a row here.
+    // Whether a wait subscribes, and so goes a tick between its looks, is decided
+    // by its kind, in one place: only where every change a look reads is
+    // announced. A new kind does not compile until it is classified there, and
+    // has a row here.
     #[test]
     fn every_kind_of_condition_says_whether_its_changes_are_announced() {
         let rows = [
@@ -3452,58 +3514,76 @@ mod tests {
         );
     }
 
-    // A wait on what nothing announces keeps the poll: a control that turns
-    // enabled just after the look at 1000 is found by the next, 100 ms later, as
-    // before the watch, and an announcement 10 ms after the change does not bring
-    // that look any sooner, since no two looks come within 100 ms. A value, which
-    // is announced, waits the tick for a change nothing announced and is read at
-    // that same 1100 after one that is. Every wait subscribes once and
-    // unsubscribes.
+    // A wait on what nothing announces subscribes to nothing: it sends no message
+    // more than a wait on an application with nothing to subscribe to, and looks
+    // when and as often as that one does. A control that turns enabled, or a
+    // button that takes the name waited for, just after the look at 1000 is found
+    // at 1100 in 12 looks, though the application announces the change at 1010.
     #[test]
-    fn a_wait_on_what_nothing_announces_keeps_the_poll() {
-        let enabled = || Condition::Enabled("e1".to_string());
-        let value = || Condition::Value {
+    fn a_wait_on_what_nothing_announces_subscribes_to_nothing() {
+        for condition in [Condition::Enabled("e1".to_string()), appears("Save")] {
+            let polled = changed_after_1000(&condition, None).expect("a wait");
+            let heard = Announcing {
+                at: vec![1_010],
+                ..Announcing::default()
+            };
+            let announced = changed_after_1000(&condition, Some(heard)).expect("a wait");
+
+            assert_eq!(
+                (polled.met, polled.looks, polled.answered),
+                (true, 12, 1_100),
+                "{condition:?}"
+            );
+            assert_eq!(announced, polled, "{condition:?}");
+        }
+    }
+
+    // A wait on what nothing announces is never refused for a subscription it
+    // does not make: where subscribing would fail, it waits as the poll does.
+    #[test]
+    fn a_wait_on_what_nothing_announces_is_not_refused_where_subscribing_would_be() {
+        for condition in [Condition::Enabled("e1".to_string()), appears("Save")] {
+            let polled = changed_after_1000(&condition, None).expect("a wait");
+            let refusing = Announcing {
+                refuses: Some(Refusal::new(
+                    false,
+                    "could not watch the application for AXCreated (AXError -25211)",
+                )),
+                ..Announcing::default()
+            };
+
+            let waited = changed_after_1000(&condition, Some(refusing));
+
+            assert_eq!(
+                waited.as_ref().ok(),
+                Some(&polled),
+                "{condition:?}: {waited:?}"
+            );
+        }
+    }
+
+    // A wait on what is announced subscribes once and unsubscribes, waits the tick
+    // for a change nothing announced, and reads one that is announced soon after:
+    // a value that changes just after the look at 1000 is read at 1250
+    // unannounced, and at 1100 announced at 1010, in 6 looks either way.
+    #[test]
+    fn a_wait_on_what_is_announced_subscribes_once_and_waits_the_tick() {
+        let value = Condition::Value {
             element: "e3".to_string(),
             value: "bob".to_string(),
         };
-        let rows = [
-            (enabled(), Vec::new(), (12, 1_100)),
-            (enabled(), vec![1_010], (12, 1_100)),
-            (value(), Vec::new(), (6, 1_250)),
-            (value(), vec![1_010], (6, 1_100)),
-        ];
-        for (condition, heard_at, answered) in rows {
-            let (recorder, ax) = platform(desktop());
-            let named = listing_of(&ax, &recorder);
-            recorder.change(1, |save| save.enabled = false);
-            let heard = announcing(&heard_at);
-            let changing = recorder.clone();
-            heard.borrow_mut().at_park = Some(Box::new(move |now| {
-                if now >= 1_000 {
-                    changing.change(1, |save| save.enabled = true);
-                    changing.change(4, |name| name.value = Some("bob".to_string()));
-                }
-            }));
-            recorder.announces(&heard);
-            let (clock, gate) = clocked();
-            let at = Looking {
-                ax: &ax,
-                scene: app_scene(),
-                named: Some(&named),
-                clock: clock.as_ref(),
+        for (heard, answered) in [(Vec::new(), 1_250), (vec![1_010], 1_100)] {
+            let script = Announcing {
+                at: heard,
+                ..Announcing::default()
             };
 
-            let (waited, _cut) =
-                wait_until(&gate, &at, &waiting_for(condition.clone(), 5_000), None)
-                    .expect("a wait");
+            let ran = changed_after_1000(&value, Some(script)).expect("a wait");
 
-            assert!(waited.met, "{condition:?}");
             assert_eq!(
-                (waited.looks, clock.now_ms()),
-                answered,
-                "{condition:?} {heard_at:?}"
+                (ran.met, ran.looks, ran.answered, ran.watches),
+                (true, 6, answered, (1, 0))
             );
-            assert_eq!((heard.borrow().made, heard.borrow().subscribed), (1, 0));
         }
     }
 
@@ -3524,7 +3604,7 @@ mod tests {
         let refused = watched(
             &ax,
             app_scene(),
-            &waiting_for(appears("Never"), 5_000),
+            &waiting_for(title_has("Never"), 5_000),
             &gate,
         )
         .expect_err("paused");
@@ -3547,7 +3627,7 @@ mod tests {
             watched(
                 &ax,
                 app_scene(),
-                &waiting_for(appears("Never"), 5_000),
+                &waiting_for(title_has("Never"), 5_000),
                 &gate,
             )
         }));
@@ -3558,7 +3638,7 @@ mod tests {
 
     // A watch that cannot subscribe ends the wait with why, before anything is
     // read, in the code an accessibility message that failed carries: refused, or
-    // sent and never answered.
+    // sent and never answered. A menu is open, and still nothing reads it.
     #[test]
     fn a_wait_that_cannot_subscribe_ends_with_why_and_reads_nothing() {
         for (refusal, code) in [
@@ -3586,7 +3666,7 @@ mod tests {
             let refused = watched(
                 &ax,
                 app_scene(),
-                &waiting_for(appears("Save"), 5_000),
+                &waiting_for(Condition::MenuOpen, 5_000),
                 &gate,
             )
             .expect_err("not watched");
@@ -3632,6 +3712,7 @@ mod tests {
             .iter()
             .map(|script| {
                 let (recorder, ax) = platform(desktop());
+                recorder.focuses(Some(0), None);
                 let quitting = recorder.clone();
                 script.borrow_mut().at_park = Some(Box::new(move |now| {
                     if now >= 300 {
@@ -3643,16 +3724,14 @@ mod tests {
                 }));
                 recorder.announces(script);
                 let (_clock, gate) = clocked();
-                let gone = Condition::Disappears {
-                    query: Query {
-                        role: Some("button".to_string()),
-                        name: Some("Save".to_string()),
-                    },
-                    scope: None,
-                };
 
-                let (waited, _cut) =
-                    watched(&ax, app_scene(), &waiting_for(gone, 1_000), &gate).expect("a wait");
+                let (waited, _cut) = watched(
+                    &ax,
+                    app_scene(),
+                    &waiting_for(title_has("Never"), 1_000),
+                    &gate,
+                )
+                .expect("a wait");
 
                 assert_eq!((script.borrow().made, script.borrow().subscribed), (1, 0));
                 (waited.met, waited.truncated)
@@ -3660,8 +3739,8 @@ mod tests {
             .collect();
         assert_eq!(
             answers,
-            vec![(true, None), (true, None)],
-            "Save went with it"
+            vec![(false, None), (false, None)],
+            "no title is read from an application that quit"
         );
     }
 

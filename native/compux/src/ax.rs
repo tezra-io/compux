@@ -574,9 +574,10 @@ pub trait Ax {
 
     /// What one condition wait on this application parks on between its looks,
     /// subscribed before it is returned, so a look made after it misses nothing the
-    /// application announces. macOS watches the application's accessibility
-    /// notifications; a platform this build watches nothing on answers
-    /// [`Unwatched`]. A refusal is why it could not subscribe, and ends the wait.
+    /// application announces. Asked only for a condition whose every change is
+    /// announced. macOS watches the application's accessibility notifications; a
+    /// platform this build watches nothing on answers [`Unwatched`]. A refusal is
+    /// why it could not subscribe, and ends the wait.
     fn watch(&self, pid: i32) -> Result<Box<dyn Watch>, Refusal>;
 }
 
@@ -598,12 +599,11 @@ pub trait Watch {
     fn park(&mut self, ms: u64, clock: &dyn Clock, wake: bool) -> Result<bool, Refusal>;
 }
 
-/// The watch of a platform this build watches nothing on: no announcement ever
-/// comes, and a park is a sleep.
-#[cfg(any(not(target_os = "macos"), test))]
+/// The watch of a wait that subscribes to nothing: one on a platform this build
+/// watches nothing on, or on a condition no announcement could serve. No
+/// announcement ever comes, and a park is a sleep.
 pub struct Unwatched;
 
-#[cfg(any(not(target_os = "macos"), test))]
 impl Watch for Unwatched {
     fn announces(&self) -> bool {
         false
@@ -2930,6 +2930,10 @@ struct Lagging {
     reads_left: usize,
 }
 
+/// An edit a scripted node takes, as [`Recorder::changes_at`] schedules one.
+#[cfg(test)]
+type Edit = Box<dyn FnOnce(&mut Scripted)>;
+
 /// What one scripted application answers, and what was asked of it.
 #[cfg(test)]
 #[derive(Default)]
@@ -2961,8 +2965,11 @@ struct Recorded {
     /// foreground change is observed between the two readings rather than set up
     /// before either of them.
     frontmost_after: Option<Option<i32>>,
-    /// What each node's `cost_ms` is charged to.
+    /// What each node's `cost_ms` is charged to, and what `timed` is read on.
     clock: Option<std::sync::Arc<dyn crate::gate::Clock>>,
+    /// Edits a node takes at the first read of facts at or after a time on
+    /// `clock`: a change that lands then, whatever a wait is parked on.
+    timed: Vec<(u64, usize, Edit)>,
     walks: usize,
     /// Indices into `elements` that answer as the application's WINDOWS, for a test
     /// that binds a target to one of them.
@@ -3208,6 +3215,21 @@ impl Recorder {
         }
     }
 
+    /// From the first read of any node's facts at or after `at` on `clock`, node
+    /// `index` reads as `edit` leaves it: a change that lands then, whatever a
+    /// wait is parked on.
+    pub fn changes_at(
+        &self,
+        at: u64,
+        clock: std::sync::Arc<dyn crate::gate::Clock>,
+        index: usize,
+        edit: impl FnOnce(&mut Scripted) + 'static,
+    ) {
+        let mut state = self.state();
+        state.clock = Some(clock);
+        state.timed.push((at, index, Box::new(edit)));
+    }
+
     /// How many walks of the application have begun: each one starts by retaining
     /// its root.
     pub fn walks(&self) -> usize {
@@ -3357,10 +3379,19 @@ impl Recorder {
         }
     }
 
-    /// One read of a node's facts, charged to the clock.
+    /// One read of a node's facts, charged to the clock, after the changes due by
+    /// then have landed.
     fn read(state: &mut Recorded, index: usize) -> Result<Facts, Unread> {
         if let Some(clock) = state.clock.clone() {
             clock.sleep(state.elements[index].cost_ms);
+            let now = clock.now_ms();
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut state.timed)
+                .into_iter()
+                .partition(|(at, _, _)| *at <= now);
+            state.timed = later;
+            for (_, node, edit) in due {
+                edit(&mut state.elements[node]);
+            }
         }
         match state.facts_fail.get(&index) {
             Some(why) => Err(*why),
@@ -3927,8 +3958,16 @@ impl Ax for Recorder {
         Some(Recorder::retain(&mut state, slot, owner))
     }
 
+    /// A subscription is a message to the application, as on macOS: a script
+    /// counts one for each it is asked for, taken or refused.
     fn watch(&self, _pid: i32) -> Result<Box<dyn Watch>, Refusal> {
-        let script = self.state().announcing.clone();
+        let script = {
+            let mut state = self.state();
+            if state.announcing.is_some() {
+                state.messages += 1;
+            }
+            state.announcing.clone()
+        };
         match script {
             Some(script) => Announcing::watch(&script),
             None => Ok(Box::new(Unwatched)),
