@@ -171,7 +171,8 @@ copied once instead.
 
 `ax_messages` says how many accessibility messages the read of the returned list
 sent. On macOS each node is read with one batched message for its role, subrole,
-title, description, enabled state and frame and one for its action names; only a
+title, description, enabled state and frame and one for its action names, which a
+find (`query`) asks only of a node it lists; only a
 node that is listed is asked which of its attributes may be written (one message
 per attribute: macOS has no batched form), what its states read, and — unless it is
 secure — its value. A verb on a reference asks only the one attribute it writes. A value is asked for only

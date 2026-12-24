@@ -398,6 +398,20 @@ pub trait Ax {
     /// Everything the element answers, in one call, or why it answered nothing.
     fn facts(&self, handle: Handle) -> Result<Facts, Unread>;
 
+    /// [`Ax::facts`], less the action names where naming them is a message of its
+    /// own (macOS). A find reads the nodes it passes this way, because it finds
+    /// none by what it does, and asks [`Ax::actions_left_out`] of a node it lists.
+    /// A platform that names them in the same read as the rest answers its facts.
+    fn facts_without_actions(&self, handle: Handle) -> Result<Facts, Unread> {
+        self.facts(handle)
+    }
+
+    /// The action names [`Ax::facts_without_actions`] left out of the element's
+    /// facts: none where it leaves none out.
+    fn actions_left_out(&self, _handle: Handle) -> Vec<String> {
+        Vec::new()
+    }
+
     /// What the element answers now, read to prove it is still the control the
     /// caller was shown: the revalidation before an action reads this first, and a
     /// reference that names nothing, or answers a DIFFERENT role now, points at
@@ -1086,14 +1100,21 @@ mod mac {
         /// Everything one node answers: one batched read for its shape and one for
         /// its own action names.
         unsafe fn read_facts(&self, element: &CFType) -> Result<Facts, Unread> {
+            let facts = self.read_shape(element)?;
+            Ok(Facts {
+                actions: self.read_actions(element),
+                ..facts
+            })
+        }
+
+        /// Everything one node answers but its action names, in one batched read.
+        unsafe fn read_shape(&self, element: &CFType) -> Result<Facts, Unread> {
             prepare(element, READ_TIMEOUT_MS);
             self.sent();
             let slots = copy_shape(element, &self.shape)?;
 
             let role = text(&slots[AT_ROLE]);
             let subrole = text(&slots[AT_SUBROLE]);
-            self.sent();
-            let actions = action_names(element);
 
             Ok(Facts {
                 secure: super::secure(role.as_deref(), subrole.as_deref()),
@@ -1102,13 +1123,19 @@ mod mac {
                 frame: frame(&slots[AT_POSITION], &slots[AT_SIZE]),
                 role,
                 subrole,
-                actions,
+                actions: Vec::new(),
                 // One call names every action, or none are named.
                 actions_partial: false,
                 // macOS places every node it can see, and lists none it cannot.
                 placeless: false,
                 hidden: false,
             })
+        }
+
+        /// Its own action names, in one message of their own.
+        unsafe fn read_actions(&self, element: &CFType) -> Vec<String> {
+            self.sent();
+            action_names(element)
         }
     }
 
@@ -1139,6 +1166,22 @@ mod mac {
         fn facts(&self, handle: Handle) -> Result<Facts, Unread> {
             let element = self.element(handle).ok_or(Unread::Gone)?;
             unsafe { self.read_facts(&element) }
+        }
+
+        fn facts_without_actions(&self, handle: Handle) -> Result<Facts, Unread> {
+            let element = self.element(handle).ok_or(Unread::Gone)?;
+            unsafe { self.read_shape(&element) }
+        }
+
+        /// All of them: [`Ax::facts_without_actions`] names none.
+        fn actions_left_out(&self, handle: Handle) -> Vec<String> {
+            let Some(element) = self.element(handle) else {
+                return Vec::new();
+            };
+            unsafe {
+                prepare(&element, READ_TIMEOUT_MS);
+                self.read_actions(&element)
+            }
         }
 
         /// Withheld at the SOURCE for a secure field, so nothing above this seam
@@ -2468,6 +2511,8 @@ struct Recorded {
     copies: usize,
     /// The nodes whose value was asked for, in order.
     values_read: Vec<usize>,
+    /// The nodes whose action names were read, in order.
+    actions_named: Vec<usize>,
     /// The write routes asked of each node, in order: all of them for a listing.
     routes_asked: Vec<(usize, Route)>,
     /// Nodes whose facts, child count or uncounted copy answer this instead.
@@ -2654,6 +2699,11 @@ impl Recorder {
         self.state().values_read.clone()
     }
 
+    /// The nodes whose action names were read, in order.
+    pub fn actions_named(&self) -> Vec<usize> {
+        self.state().actions_named.clone()
+    }
+
     /// Every write route asked, by node, in order.
     pub fn routes_asked(&self) -> Vec<(usize, Route)> {
         self.state().routes_asked.clone()
@@ -2815,6 +2865,31 @@ impl Recorder {
         }
     }
 
+    /// One question for an element's facts, naming its actions only when `named`.
+    fn answer(&self, handle: Handle, named: bool) -> Result<Facts, Unread> {
+        let mut state = self.state();
+        state.messages += 1;
+        let index = match *state.held.get(&handle.0).ok_or(Unread::Gone)? {
+            Slot::Application => {
+                return Ok(Facts {
+                    role: Some("AXApplication".to_string()),
+                    enabled: true,
+                    ..Facts::default()
+                })
+            }
+            Slot::Node(index) => index,
+        };
+        let facts = Recorder::read(&mut state, index)?;
+        if !named {
+            return Ok(Facts {
+                actions: Vec::new(),
+                ..facts
+            });
+        }
+        state.actions_named.push(index);
+        Ok(facts)
+    }
+
     /// A lagging write shows on the first value read after its stale ones run out.
     fn land(state: &mut Recorded, index: usize) {
         let Some(lagging) = state.lagging.as_mut().filter(|lag| lag.index == index) else {
@@ -2858,16 +2933,23 @@ impl Ax for Recorder {
     }
 
     fn facts(&self, handle: Handle) -> Result<Facts, Unread> {
+        self.answer(handle, true)
+    }
+
+    /// As the macOS reader: everything but the action names, which are a
+    /// question of their own.
+    fn facts_without_actions(&self, handle: Handle) -> Result<Facts, Unread> {
+        self.answer(handle, false)
+    }
+
+    fn actions_left_out(&self, handle: Handle) -> Vec<String> {
         let mut state = self.state();
         state.messages += 1;
-        match *state.held.get(&handle.0).ok_or(Unread::Gone)? {
-            Slot::Application => Ok(Facts {
-                role: Some("AXApplication".to_string()),
-                enabled: true,
-                ..Facts::default()
-            }),
-            Slot::Node(index) => Recorder::read(&mut state, index),
-        }
+        let Some(index) = Recorder::node(&state, handle) else {
+            return Vec::new();
+        };
+        state.actions_named.push(index);
+        state.elements[index].actions.clone()
     }
 
     /// As a reader that finds a reference again by its place: what the test says

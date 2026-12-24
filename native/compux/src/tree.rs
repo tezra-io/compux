@@ -304,25 +304,46 @@ pub fn walk_roots(
     walker.done()
 }
 
-/// Whether a node is what a find asks for: its normalised role, and its text — its
-/// label, or for static text its value — containing the name, ignoring case.
-pub fn matches(query: &Query, kind: &str, label: Option<&str>, value: Option<&str>) -> bool {
-    if query.role.as_deref().is_some_and(|role| role != kind) {
-        return false;
+/// A find as one walk compares it: the role it names, and its name lowercased once
+/// for the walk rather than once for every node the walk passes.
+struct Finding<'a> {
+    role: Option<&'a str>,
+    needle: Option<String>,
+}
+
+impl<'a> Finding<'a> {
+    fn of(query: &'a Query) -> Finding<'a> {
+        Finding {
+            role: query.role.as_deref(),
+            needle: query.name.as_deref().map(str::to_lowercase),
+        }
     }
-    let Some(name) = &query.name else {
-        return true;
-    };
-    let needle = name.to_lowercase();
-    let says = |text: Option<&str>| text.is_some_and(|text| text.to_lowercase().contains(&needle));
-    // A field's value is what it holds, not what it is called.
-    says(label) || (kind == "text" && says(value))
+
+    /// Whether a node of this normalised role can match at all. Asked before
+    /// anything more is read of the node.
+    fn admits(&self, kind: &str) -> bool {
+        self.role.is_none_or(|role| role == kind)
+    }
+
+    /// Whether a node's text — its label, or for static text its value — contains
+    /// the name, ignoring case. A find with no name asks nothing of it.
+    fn says(&self, kind: &str, label: Option<&str>, value: Option<&str>) -> bool {
+        let Some(needle) = self.needle.as_deref() else {
+            return true;
+        };
+        let says =
+            |text: Option<&str>| text.is_some_and(|text| text.to_lowercase().contains(needle));
+        // A field's value is what it holds, not what it is called.
+        says(label) || (kind == "text" && says(value))
+    }
 }
 
 /// One traversal in progress.
 struct Walker<'a> {
     ax: &'a Rc<dyn Ax>,
     shape: &'a Shape,
+    /// The shape's find, when it has one.
+    finding: Option<Finding<'a>>,
     clock: &'a dyn Clock,
     deadline_ms: u64,
     visited: usize,
@@ -348,6 +369,7 @@ impl<'a> Walker<'a> {
         Walker {
             ax,
             shape,
+            finding: shape.query.as_ref().map(Finding::of),
             clock,
             deadline_ms,
             visited: 0,
@@ -377,9 +399,22 @@ impl<'a> Walker<'a> {
         }
         self.visited += 1;
 
-        match self.ax.facts(root) {
+        match self.facts(root) {
             Ok(facts) => self.descend(root, facts.label, 0),
             Err(why) => self.unanswered(why, root, 0),
+        }
+    }
+
+    /// One node's facts. A find reads them without the action names where the
+    /// platform names those in a message of their own: it finds no node by what
+    /// it does, and [`Walker::collect`] asks for them only of a node it lists.
+    /// Every other walk lists a node for its actions, so it reads them with the
+    /// rest.
+    fn facts(&self, handle: Handle) -> Result<Facts, Unread> {
+        if self.finding.is_some() {
+            self.ax.facts_without_actions(handle)
+        } else {
+            self.ax.facts(handle)
         }
     }
 
@@ -406,7 +441,7 @@ impl<'a> Walker<'a> {
         let handle = element.handle();
         // Listed or not, the element stays held until its children have been read:
         // they are read through it. That holds on every path out of here.
-        let facts = match self.ax.facts(handle) {
+        let facts = match self.facts(handle) {
             Ok(facts) => facts,
             Err(why) => return self.unanswered(why, handle, depth),
         };
@@ -476,7 +511,7 @@ impl<'a> Walker<'a> {
         root: bool,
     ) -> Option<Retained> {
         let shape = self.shape;
-        let Some(query) = &shape.query else {
+        let Some(finding) = &self.finding else {
             let wanted =
                 (root && shape.list_root) || eligible(facts.role.as_deref(), &facts.actions);
             return if wanted {
@@ -490,15 +525,19 @@ impl<'a> Walker<'a> {
             facts.role.as_deref().unwrap_or(""),
             facts.subrole.as_deref(),
         );
+        // A node of another role is asked nothing more; its children still are.
+        if !finding.admits(kind) {
+            return Some(element);
+        }
         // Static text is found by what it says, so a find by name reads its value;
         // nothing else is asked for one unless it is listed.
-        let text = query.name.is_some() && kind == "text" && !facts.secure;
+        let text = finding.needle.is_some() && kind == "text" && !facts.secure;
         let value = if text {
             self.ax.value(element.handle())
         } else {
             None
         };
-        if !matches(query, kind, facts.label.as_deref(), value.as_deref()) {
+        if !finding.says(kind, facts.label.as_deref(), value.as_deref()) {
             return Some(element);
         }
         self.collect(facts, element, parent, None, text.then_some(value))
@@ -644,10 +683,10 @@ impl<'a> Walker<'a> {
     /// where the platform places nothing, which is listed with no click point.
     /// Only then is it asked which writes it
     /// takes, what its states read and — unless it is secure — what its value is: a
-    /// message each, and the walk passes many more nodes than it lists. `value` is
-    /// the value a find already read, so it is not asked twice. Otherwise the
-    /// element comes back, so it stays held while its children are read through
-    /// it.
+    /// message each, and the walk passes many more nodes than it lists. A find also
+    /// asks for the action names its facts left out. `value` is the value a find
+    /// already read, so it is not asked twice. Otherwise the element comes back,
+    /// so it stays held while its children are read through it.
     fn collect(
         &mut self,
         facts: Facts,
@@ -674,6 +713,10 @@ impl<'a> Walker<'a> {
         };
         let routes = self.routes(handle, parent);
         let states = self.states(handle, kind);
+        let mut actions = facts.actions;
+        if self.finding.is_some() {
+            actions.extend(self.ax.actions_left_out(handle));
+        }
         let under = self.listed.last().copied();
 
         self.nodes.push(Node {
@@ -685,7 +728,7 @@ impl<'a> Walker<'a> {
             enabled: facts.enabled,
             label: facts.label,
             path: self.path(),
-            actions: facts.actions,
+            actions,
             subrole: facts.subrole,
             hidden,
             under,
@@ -1739,6 +1782,12 @@ mod tests {
         }
     }
 
+    /// A find's verdict on one node, in the walk's order: its role, then its text.
+    fn matches(query: &Query, kind: &str, label: Option<&str>, value: Option<&str>) -> bool {
+        let finding = Finding::of(query);
+        finding.admits(kind) && finding.says(kind, label, value)
+    }
+
     // A find compares the normalised role exactly and the name as a substring of
     // the node's text, ignoring case; static text is found by what it says.
     #[test]
@@ -1831,6 +1880,136 @@ mod tests {
             vec![0],
             "the field's value was never asked"
         );
+    }
+
+    /// Static text on screen that says `value` and has no label.
+    fn saying(value: &str) -> Scripted {
+        Scripted {
+            value: Some(value.to_string()),
+            frame: Some(frame(0.0, 0.0)),
+            ..Scripted::of("AXStaticText")
+        }
+    }
+
+    // A find for a role reads nothing more of a node of another role: the static
+    // text a find for the button "Save" passes is never asked what it says, even
+    // where it says "save".
+    #[test]
+    fn a_find_for_a_role_reads_no_value_of_a_node_of_another_role() {
+        let (recorder, ax) = platform(vec![
+            Scripted::group("Document", &[1, 2, 3, 4]),
+            saying("Saved 3 files"),
+            saying("Save before closing"),
+            saying("Nothing to see"),
+            Scripted::button("Save", frame(0.0, 40.0)),
+        ]);
+        let before = ax.messages();
+
+        let found = shaped(&ax, &find(Some("button"), Some("save")));
+
+        assert_eq!(labels(&found), vec!["Save"]);
+        assert_eq!(
+            recorder.values_read(),
+            vec![4],
+            "the button's, and no text's"
+        );
+        // The application and the document: facts, count, page each. Each text:
+        // its facts and its count. The button: its facts, its value, its routes,
+        // its states, the actions its facts left out and its count, and its
+        // document is asked once whether it selects its children.
+        assert_eq!(ax.messages() - before, 2 * 3 + 3 * 2 + 7);
+    }
+
+    // A find by name still finds static text by what it says alone, whether it
+    // names no role or names text's.
+    #[test]
+    fn a_find_by_name_still_finds_text_that_says_it_only_in_its_value() {
+        let (_recorder, ax) = platform(vec![
+            Scripted {
+                label: Some("Summary".to_string()),
+                ..saying("Total: 4")
+            },
+            Scripted::button("Save", frame(0.0, 40.0)),
+        ]);
+
+        for shape in [find(None, Some("TOTAL")), find(Some("text"), Some("total"))] {
+            let found = shaped(&ax, &shape);
+            assert_eq!(labels(&found), vec!["Summary"], "{shape:?}");
+            assert_eq!(found.nodes[0].value.as_deref(), Some("Total: 4"));
+        }
+    }
+
+    // No node is found by what it does, so a find names the actions of only the
+    // nodes it lists, which still carry them. A listing of every control lists a
+    // node for its actions, so it names them for every node it reads.
+    #[test]
+    fn a_find_names_the_actions_of_only_the_nodes_it_lists() {
+        let (recorder, ax) = platform(vec![
+            Scripted::group("Toolbar", &[1, 2, 3]),
+            acting("AXGroup", "Card", &["AXPress"]),
+            holding("AXStaticText", "Saved", &[]),
+            Scripted::button("Save", frame(0.0, 40.0)),
+        ]);
+
+        let found = shaped(&ax, &find(Some("button"), Some("save")));
+
+        assert_eq!(labels(&found), vec!["Save"]);
+        assert_eq!(found.nodes[0].actions, vec!["AXPress".to_string()]);
+        assert_eq!(found.nodes[0].verbs(), vec!["press"]);
+        assert_eq!(recorder.actions_named(), vec![3], "the listed button's");
+        drop(found);
+
+        let listed = whole(&ax);
+
+        assert_eq!(
+            labels(&listed),
+            vec!["Card", "Save"],
+            "the card by its action"
+        );
+        assert_eq!(recorder.actions_named(), vec![3, 0, 1, 2, 3]);
+    }
+
+    // A find that rejects a node by its role first answers what it answered
+    // before: both buttons of one name, in the tree's order, each with its own
+    // path, the second inside a node of another role whose children are walked.
+    #[test]
+    fn a_find_keeps_two_buttons_of_one_name_in_order_with_their_paths() {
+        let (_recorder, ax) = platform(vec![
+            Scripted::group("Window", &[1, 4]),
+            Scripted::group("Toolbar", &[2, 3]),
+            Scripted::button("Save", frame(0.0, 0.0)),
+            saying("Save your work"),
+            holding("AXLink", "Sheet", &[5, 6]),
+            saying("Saved"),
+            Scripted::button("Save", frame(0.0, 40.0)),
+        ]);
+
+        let found = shaped(&ax, &find(Some("button"), Some("save")));
+
+        assert_eq!(labels(&found), vec!["Save", "Save"]);
+        assert_eq!(found.nodes[0].frame, Some(frame(0.0, 0.0)));
+        assert_eq!(found.nodes[0].path, vec!["Window", "Toolbar"]);
+        assert_eq!(found.nodes[1].frame, Some(frame(0.0, 40.0)));
+        assert_eq!(found.nodes[1].path, vec!["Window", "Sheet"]);
+        assert_eq!(found.truncated, None);
+    }
+
+    // A find cut short says so exactly as before: a list longer than a walk reads
+    // of one parent keeps the button inside the cut and says it saw no further.
+    #[test]
+    fn a_find_cut_short_finds_what_it_read_and_says_so() {
+        let mut elements = vec![Scripted::group("List", &(1..=251).collect::<Vec<_>>())];
+        elements.extend((1..=251).map(|index| match index {
+            11 | 251 => Scripted::button("Save", frame(0.0, index as f64)),
+            _ => saying(&format!("Save {index}")),
+        }));
+        let (_recorder, ax) = platform(elements);
+
+        let found = shaped(&ax, &find(Some("button"), Some("save")));
+
+        assert_eq!(labels(&found), vec!["Save"]);
+        assert_eq!(found.nodes[0].frame, Some(frame(0.0, 11.0)));
+        assert_eq!(found.truncated, Some("nodes"));
     }
 
     /// A window holding a sidebar that holds a list of two buttons — the list at
