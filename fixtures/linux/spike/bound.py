@@ -853,7 +853,7 @@ def xid_reuse_check(helper):
     if first is None or not shown:
         return {"flow": "a reused window id never revives a binding", "passed": False,
                 "why": f"the victim window was listed {first is not None}, shown {shown}"}
-    _, bound = helper.ask("select_target", window_id=first["id"])
+    _, bound = helper.ask("select_target", window_id=first["id"], mode="visual")
     _, before = helper.ask("screenshot", target_id=bound.get("target_id"))
     victim.destroy()
     closed = wait_listed(helper, VICTIM, present=False) is None
@@ -904,7 +904,7 @@ def lazy_window_check(helper):
         return {"flow": flow, "passed": False,
                 "why": f"the lazy window was listed {listed_lazy is not None}, shown {shown}, "
                        f"under the cover {under}"}
-    _, bound = helper.ask("select_target", window_id=listed_lazy["id"])
+    _, bound = helper.ask("select_target", window_id=listed_lazy["id"], mode="visual")
     stray = cover_pixels(bound) if bound.get("data") else 0
     helper.ask("release_target")
     lazy.destroy()
@@ -989,7 +989,7 @@ def bordered_window_check(helper, display, out):
         window = wait_listed(helper, BORDERED)
         if window is None:
             return {"flow": flow, "passed": False, "why": "the bordered window was never listed"}
-        _, bound = helper.ask("select_target", window_id=window["id"])
+        _, bound = helper.ask("select_target", window_id=window["id"], mode="visual")
         first, first_why = all_window(bound, BORDERED_COLOUR)
         victim.set_colour(RECOLOURED)
         victim.set_border(BORDER_WIDTHS[1])
@@ -1019,7 +1019,7 @@ def badge_restack_check(helper, display, oracle):
     popup = Victim(POPUP, POPUP_COLOUR, place=POPUP_AWAY, display=display, override=True)
     try:
         window = wait_listed(helper, RAISED)
-        _, bound = helper.ask("select_target", window_id=window["id"]) if window else (None, {})
+        _, bound = helper.ask("select_target", window_id=window["id"], mode="visual") if window else (None, {})
         shown = wait_for(lambda: len(badges(display=display)) == 1)
         if not bound.get("ok") or not shown:
             return {"flow": flow, "passed": False,
@@ -1059,7 +1059,7 @@ def badge_held_check(helper, display, oracle):
     popup, closed = None, False
     try:
         window = wait_listed(helper, HELD)
-        _, bound = helper.ask("select_target", window_id=window["id"]) if window else (None, {})
+        _, bound = helper.ask("select_target", window_id=window["id"], mode="visual") if window else (None, {})
         shown = wait_for(lambda: len(badges(display=display)) == 1)
         if not bound.get("ok") or not shown:
             return {"flow": flow, "passed": False,
@@ -1112,7 +1112,7 @@ def badge_sibling_check(helper, display, oracle):
     popup = Victim(POPUP, POPUP_COLOUR, place=POPUP_AWAY, display=display, override=True)
     try:
         window = wait_listed(helper, UNDER)
-        _, bound = helper.ask("select_target", window_id=window["id"]) if window else (None, {})
+        _, bound = helper.ask("select_target", window_id=window["id"], mode="visual") if window else (None, {})
         shown = wait_for(lambda: len(badges(display=display)) == 1)
         if not bound.get("ok") or not shown:
             return {"flow": flow, "passed": False,
@@ -1157,7 +1157,7 @@ def badge_stage_check(helper, display, oracle):
     stage = None
     try:
         window = wait_listed(helper, STAGED)
-        _, bound = helper.ask("select_target", window_id=window["id"]) if window else (None, {})
+        _, bound = helper.ask("select_target", window_id=window["id"], mode="visual") if window else (None, {})
         shown = wait_for(lambda: len(badges(display=display)) == 1)
         if not bound.get("ok") or not shown:
             return {"flow": flow, "passed": False,
@@ -1211,7 +1211,7 @@ def resize_while_captured_check(helper, display):
     resized.listed_on_root()
     try:
         window = wait_listed(helper, RESIZED)
-        _, bound = helper.ask("select_target", window_id=window["id"]) if window else (None, {})
+        _, bound = helper.ask("select_target", window_id=window["id"], mode="visual") if window else (None, {})
         if not bound.get("ok"):
             return {"flow": flow, "passed": False,
                     "why": f"select {bound.get('error') or 'ok'} {bound.get('detail')}"}
@@ -1247,7 +1247,7 @@ def cycles_check(helper, fixture):
     left, and the helper's resident memory stays flat after the first few."""
     series, failed = [], []
     for cycle in range(1, CYCLES + 1):
-        _, bound = helper.ask("select_target", window_id=fixture["id"])
+        _, bound = helper.ask("select_target", window_id=fixture["id"], mode="visual")
         shown = bool(bound.get("ok")) and wait_for(lambda: len(badges()) == 1)
         _, released = helper.ask("release_target")
         gone = wait_for(lambda: not badge_processes() and not badges(visible=False))
@@ -1303,7 +1303,7 @@ def bound_steps(helper, display, args, records):
     if not arranged["passed"]:
         return
     fixture, cover = found[FIXTURE], found[COVER]
-    _, bound = helper.ask("select_target", window_id=fixture["id"])
+    _, bound = helper.ask("select_target", window_id=fixture["id"], mode="visual")
     yield {"flow": "select the fixture", "passed": bool(bound.get("ok")),
            "why": f"{bound.get('error') or 'ok'} {bound.get('detail') or ''}; ax_binding "
                   f"{bound.get('ax_binding')}, methods {bound.get('methods')}"}

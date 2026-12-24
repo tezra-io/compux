@@ -154,7 +154,7 @@ def window_id(helper, title):
 def cycles(helper, window, count):
     series, failed = [], []
     for cycle in range(1, count + 1):
-        bound = helper.ask("select_target", window_id=window)
+        bound = helper.ask("select_target", window_id=window, mode="visual")
         up = bool(bound.get("ok")) and wait_badges(helper.proc.pid, 1)
         released = helper.ask("release_target")
         gone = wait_badges(helper.proc.pid, 0)
@@ -173,7 +173,7 @@ def cycles(helper, window, count):
 
 
 def session(helper, window, save):
-    bound = helper.ask("select_target", window_id=window)
+    bound = helper.ask("select_target", window_id=window, mode="visual")
     print("bound   ", shown(bound, save), flush=True)
     target = {"target_id": bound["target_id"]} if bound.get("ok") else {}
     if sys.stdin.isatty():

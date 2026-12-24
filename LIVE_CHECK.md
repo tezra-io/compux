@@ -1676,7 +1676,7 @@ COMPUX_DISCLAIMED=1 python3 /tmp/cx.py "$CX"
 # at the prompt, one line at a time:
 {"action":"windows"}
 #   ... read the fixture app's `id` out of that list, then:
-{"action":"select_target","window_id":<id>}
+{"action":"select_target","window_id":<id>,"mode":"visual"}
 ```
 
 What to look at, in order:
@@ -1843,7 +1843,7 @@ ps -o rss= -p $(pgrep -f 'release/compux' | head -1)
 Then, in ONE `cx.py` session, twenty times:
 
 ```
-{"action":"select_target","window_id":<id>}
+{"action":"select_target","window_id":<id>,"mode":"visual"}
 {"action":"release_target"}
 ```
 
@@ -2270,7 +2270,7 @@ answered by a modal window: note what `dispatch` says). Press Cancel by hand.
 The unit tests prove what a binding does to `focused`, `menu` and `dialog` on a
 recording platform; the macOS reader's half (an element's `AXWindow` against the
 bound window, for the focus and for a menu of the application's) has never run. Bind the fixture window (`windows`, then
-`select_target` with its id, `T` below), and send each with `"target_id":"T"`:
+`select_target` with its id and `"mode":"visual"`, `T` below), and send each with `"target_id":"T"`:
 
 * With the caret in the fixture's text field,
   `{"action":"elements","scope":"focused","target_id":"T"}` lists the field.
