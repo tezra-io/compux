@@ -301,7 +301,9 @@ defmodule Compux.Protocol do
   @doc """
   The `identity` of a `windows` row or a `select_target` reply (v13): `{:ok,
   identity}`, or `{:ok, nil}` where the helper proved none (on X11, always). A
-  policy treats `nil` as unknown, never as a match. Any other shape, or a reply
+  policy treats `nil` as unknown, never as a match. An identity always has
+  Apple's anchor (`"apple"`) or a team behind it, so its `"bundle_id"` was sealed
+  by Apple or by that team. Any other shape, one neither vouches for, or a reply
   without the field, is `{:error, reason}`: nothing is read in part.
   """
   @spec identity(map()) :: {:ok, identity() | nil} | {:error, String.t()}
@@ -312,7 +314,7 @@ defmodule Compux.Protocol do
           %{"bundle_id" => bundle_id, "team_id" => team_id, "apple" => apple} = identity
       })
       when map_size(identity) == 3 and is_boolean(apple) do
-    if identifier?(bundle_id) and identifier?(team_id),
+    if identifier?(bundle_id) and identifier?(team_id) and (apple or team_id != nil),
       do: {:ok, identity},
       else: {:error, "identity is not one protocol 13 sends: #{inspect(identity)}"}
   end

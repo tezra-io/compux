@@ -7,11 +7,13 @@
 //! PROCESS, by its pid, and only from a signature the system validates against
 //! the code that process is running; never from a title, a name or a path.
 //!
-//! **One seam.** [`Signatures`] answers one process's identity, or none where its
-//! signature cannot be read or is not valid. The macOS implementation is the only
-//! code that touches the Security framework. X11 proves nothing: `_NET_WM_PID`
-//! and `WM_CLASS` are properties a client writes on its own window, so
-//! [`Unproven`] answers none for every process. [`Reader`] sits above the seam:
+//! **One seam.** [`Signatures`] answers what one process's signature says, or
+//! nothing where it cannot be read or is not valid. The macOS implementation is
+//! the only code that touches the Security framework. X11 proves nothing:
+//! `_NET_WM_PID` and `WM_CLASS` are properties a client writes on its own window,
+//! so [`Unproven`] answers nothing for every process. Above the seam,
+//! [`AppIdentity::proved_by`] decides what a signature proves, the same for every
+//! platform: only what Apple's anchor or a team vouches for. [`Reader`] sits there:
 //! each distinct process read once, all at the same time, and none waited on
 //! past its budget or the request's deadline; a Stop ends the wait. It is tested
 //! against [`Scripted`].
@@ -43,12 +45,13 @@ const READ_BUDGET_MS: u64 = 500;
 const MAX_RUNNING_READS: usize = 64;
 
 /// The longest bundle or team id taken, in bytes.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MAX_ID_BYTES: usize = 255;
 
-/// What a valid code signature proves about the process running it.
+/// What a valid code signature says about the process running it, as the OS
+/// reads it. Whether that proves who the process is, [`AppIdentity::proved_by`]
+/// decides.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppIdentity {
+pub struct Signature {
     /// The bundle identifier in the Info.plist the signature seals; `None` for
     /// code that is no bundle (a command-line tool).
     pub bundle_id: Option<String>,
@@ -60,29 +63,34 @@ pub struct AppIdentity {
     pub apple: bool,
 }
 
+/// What a valid code signature proves about the process running it: a
+/// [`Signature`] that passed [`AppIdentity::proved_by`], the only way one is made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppIdentity {
+    signature: Signature,
+}
+
 impl AppIdentity {
-    /// An identity from what a validated signature says, or `None` where an id in
-    /// it is not one an identifier can be: empty, longer than [`MAX_ID_BYTES`], or
-    /// holding anything but printable ASCII (a space, a newline, a control). The
-    /// ids are compared by a policy and read in a reply, so one is never altered
-    /// to fit, and never sent without the rest: the whole identity is then
-    /// unproved. Only a build that reads signatures (macOS) makes one.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn checked(
-        bundle_id: Option<String>,
-        team_id: Option<String>,
-        apple: bool,
-    ) -> Option<AppIdentity> {
+    /// The identity a signature proves, or `None` where it proves none.
+    ///
+    /// Apple's anchor or a team must vouch for it. An ad-hoc signature is valid
+    /// and seals whatever bundle id its author typed, so with neither the bundle
+    /// id is that author's word and nothing is proved; any identity's bundle id
+    /// was sealed by Apple or by a team Apple issued a certificate to.
+    ///
+    /// An id must be one an identifier can be: not empty, at most
+    /// [`MAX_ID_BYTES`], and printable ASCII only (no space, newline or control).
+    /// The ids are compared by a policy and read in a reply, so one is never
+    /// altered to fit, and never sent without the rest: the whole identity is
+    /// then unproved.
+    pub fn proved_by(signature: Signature) -> Option<AppIdentity> {
+        let vouched = signature.apple || signature.team_id.is_some();
         let well_formed = |id: &Option<String>| id.as_deref().is_none_or(identifier);
-        (well_formed(&bundle_id) && well_formed(&team_id)).then_some(AppIdentity {
-            bundle_id,
-            team_id,
-            apple,
-        })
+        (vouched && well_formed(&signature.bundle_id) && well_formed(&signature.team_id))
+            .then_some(AppIdentity { signature })
     }
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn identifier(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_BYTES && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
@@ -91,10 +99,10 @@ fn identifier(id: &str) -> bool {
 /// nothing was proved.
 pub fn wire(identity: Option<&AppIdentity>) -> Value {
     match identity {
-        Some(identity) => json!({
-            "bundle_id": identity.bundle_id,
-            "team_id": identity.team_id,
-            "apple": identity.apple,
+        Some(AppIdentity { signature }) => json!({
+            "bundle_id": signature.bundle_id,
+            "team_id": signature.team_id,
+            "apple": signature.apple,
         }),
         None => Value::Null,
     }
@@ -105,9 +113,10 @@ pub fn wire(identity: Option<&AppIdentity>) -> Value {
 /// `Send + Sync` because each read runs on a thread of its own, so a stuck one
 /// holds nobody else up.
 pub trait Signatures: Send + Sync {
-    /// The identity process `pid`'s signature proves, or `None` where it cannot
-    /// be read or is not valid. May block on the OS: [`Reader`] bounds it.
-    fn identity(&self, pid: i32) -> Option<AppIdentity>;
+    /// What process `pid`'s signature says, or `None` where it cannot be read or
+    /// is not valid. May block on the OS: [`Reader`] bounds it. What it proves is
+    /// decided above the seam, the same on every platform.
+    fn signature(&self, pid: i32) -> Option<Signature>;
 }
 
 /// The identities one request reports, read through [`Signatures`].
@@ -196,7 +205,9 @@ impl Reader {
         let spawned = thread::Builder::new()
             .name("compux-identity".to_string())
             .spawn(move || {
-                let identity = signatures.identity(running.pid);
+                let identity = signatures
+                    .signature(running.pid)
+                    .and_then(AppIdentity::proved_by);
                 running.answer(identity);
             });
 
@@ -271,7 +282,7 @@ fn locked(reading: &Mutex<HashSet<i32>>) -> MutexGuard<'_, HashSet<i32>> {
 /// and a revocation check that waits on one would hold the reply for seconds.
 #[cfg(target_os = "macos")]
 pub mod mac {
-    use super::{AppIdentity, Signatures};
+    use super::{Signature, Signatures};
     use core_foundation::base::{CFType, CFTypeRef, TCFType};
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::number::CFNumber;
@@ -318,7 +329,7 @@ pub mod mac {
     pub struct Real;
 
     impl Signatures for Real {
-        fn identity(&self, pid: i32) -> Option<AppIdentity> {
+        fn signature(&self, pid: i32) -> Option<Signature> {
             unsafe {
                 let code = guest(pid)?;
                 if SecCodeCheckValidity(code.as_CFTypeRef(), NO_NETWORK, ptr::null()) != 0 {
@@ -326,7 +337,11 @@ pub mod mac {
                 }
                 let apple = satisfies(&code, APPLE)?;
                 let information = signing_information(&code)?;
-                AppIdentity::checked(bundle_id(&information), team_id(&information), apple)
+                Some(Signature {
+                    bundle_id: bundle_id(&information),
+                    team_id: team_id(&information),
+                    apple,
+                })
             }
         }
     }
@@ -412,22 +427,28 @@ pub mod mac {
 
         // The one real process a test may read without flaking: this one. A test
         // binary is linker-signed, ad hoc, on Apple silicon (where all code is
-        // signed): valid, no bundle, no team, and not Apple's. A pid no process
-        // has proves nothing.
+        // signed): valid, no bundle, no team, and not Apple's, so it proves no
+        // identity. A pid no process has has no signature at all.
         #[cfg(target_arch = "aarch64")]
         #[test]
-        fn this_processs_own_signature_is_read_and_no_process_has_none() {
+        fn this_processs_own_signature_is_read_and_proves_nothing() {
             let me = std::process::id() as i32;
+            let mine = Real.signature(me);
 
             assert_eq!(
-                Real.identity(me),
-                Some(AppIdentity {
+                mine,
+                Some(Signature {
                     bundle_id: None,
                     team_id: None,
                     apple: false,
                 })
             );
-            assert_eq!(Real.identity(-1), None);
+            assert_eq!(
+                mine.and_then(crate::app_identity::AppIdentity::proved_by),
+                None,
+                "ad hoc"
+            );
+            assert_eq!(Real.signature(-1), None);
         }
     }
 }
@@ -445,7 +466,7 @@ pub struct Unproven;
 
 #[cfg(not(target_os = "macos"))]
 impl Signatures for Unproven {
-    fn identity(&self, _pid: i32) -> Option<AppIdentity> {
+    fn signature(&self, _pid: i32) -> Option<Signature> {
         None
     }
 }
@@ -457,7 +478,7 @@ impl Signatures for Unproven {
 /// process asked.
 #[cfg(test)]
 pub struct Scripted {
-    answers: HashMap<i32, AppIdentity>,
+    answers: HashMap<i32, Signature>,
     stuck: Vec<i32>,
     panicking: Vec<i32>,
     released: std::sync::Mutex<bool>,
@@ -468,25 +489,21 @@ pub struct Scripted {
 #[cfg(test)]
 impl Scripted {
     /// Each listed process answers its identity; any other answers none.
-    pub fn new(answers: Vec<(i32, AppIdentity)>) -> Arc<Scripted> {
+    pub fn new(answers: Vec<(i32, Signature)>) -> Arc<Scripted> {
         Scripted::with(answers, Vec::new(), Vec::new())
     }
 
     /// The same, with the reads of `stuck` waiting until [`Scripted::release`].
-    pub fn stuck_on(answers: Vec<(i32, AppIdentity)>, stuck: Vec<i32>) -> Arc<Scripted> {
+    pub fn stuck_on(answers: Vec<(i32, Signature)>, stuck: Vec<i32>) -> Arc<Scripted> {
         Scripted::with(answers, stuck, Vec::new())
     }
 
     /// The same, with the reads of `panicking` panicking.
-    pub fn panics_on(answers: Vec<(i32, AppIdentity)>, panicking: Vec<i32>) -> Arc<Scripted> {
+    pub fn panics_on(answers: Vec<(i32, Signature)>, panicking: Vec<i32>) -> Arc<Scripted> {
         Scripted::with(answers, Vec::new(), panicking)
     }
 
-    fn with(
-        answers: Vec<(i32, AppIdentity)>,
-        stuck: Vec<i32>,
-        panicking: Vec<i32>,
-    ) -> Arc<Scripted> {
+    fn with(answers: Vec<(i32, Signature)>, stuck: Vec<i32>, panicking: Vec<i32>) -> Arc<Scripted> {
         Arc::new(Scripted {
             answers: answers.into_iter().collect(),
             stuck,
@@ -511,7 +528,7 @@ impl Scripted {
 
 #[cfg(test)]
 impl Signatures for Scripted {
-    fn identity(&self, pid: i32) -> Option<AppIdentity> {
+    fn signature(&self, pid: i32) -> Option<Signature> {
         self.asked
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -531,10 +548,10 @@ impl Signatures for Scripted {
     }
 }
 
-/// An identity a test cares about only by its bundle id.
+/// A team's signature, which a test cares about only by its bundle id.
 #[cfg(test)]
-pub fn signed(bundle_id: &str) -> AppIdentity {
-    AppIdentity {
+pub fn signed(bundle_id: &str) -> Signature {
+    Signature {
         bundle_id: Some(bundle_id.to_string()),
         team_id: Some("A1B2C3D4E5".to_string()),
         apple: false,
@@ -559,6 +576,19 @@ mod tests {
         )
     }
 
+    fn signature(bundle_id: Option<&str>, team_id: Option<&str>, apple: bool) -> Signature {
+        Signature {
+            bundle_id: bundle_id.map(str::to_string),
+            team_id: team_id.map(str::to_string),
+            apple,
+        }
+    }
+
+    /// The identity a team's signature of this bundle id proves.
+    fn proved(bundle_id: &str) -> Option<AppIdentity> {
+        AppIdentity::proved_by(signed(bundle_id))
+    }
+
     // Each process once, however many of its windows are listed, and each its own
     // answer: one with no valid signature has none.
     #[test]
@@ -574,8 +604,8 @@ mod tests {
             .expect("nothing stopped it");
 
         assert_eq!(identities.len(), 3);
-        assert_eq!(identities[&100], Some(signed("com.example.notes")));
-        assert_eq!(identities[&200], Some(signed("com.example.mail")));
+        assert_eq!(identities[&100], proved("com.example.notes"));
+        assert_eq!(identities[&200], proved("com.example.mail"));
         assert_eq!(identities[&300], None, "no valid signature");
         let mut asked = scripted.asked();
         asked.sort_unstable();
@@ -644,10 +674,7 @@ mod tests {
         for _ in 0..=MAX_RUNNING_READS {
             assert_eq!(reader.one(7, &gate, Some(gate.now_ms() + 20)), Ok(None));
         }
-        assert_eq!(
-            reader.one(8, &gate, None),
-            Ok(Some(signed("com.example.fine")))
-        );
+        assert_eq!(reader.one(8, &gate, None), Ok(proved("com.example.fine")));
         let sevens = scripted.asked().iter().filter(|pid| **pid == 7).count();
         assert_eq!(sevens, 1, "{:?}", scripted.asked());
 
@@ -665,10 +692,7 @@ mod tests {
         for _ in 0..MAX_RUNNING_READS {
             assert_eq!(reader.one(9, &gate, None), Ok(None));
         }
-        assert_eq!(
-            reader.one(8, &gate, None),
-            Ok(Some(signed("com.example.fine")))
-        );
+        assert_eq!(reader.one(8, &gate, None), Ok(proved("com.example.fine")));
         assert_eq!(scripted.asked().len(), MAX_RUNNING_READS + 1);
     }
 
@@ -699,19 +723,11 @@ mod tests {
     // proves nothing, and takes the whole identity with it.
     #[test]
     fn an_id_no_identifier_could_be_leaves_no_identity() {
-        let id = |text: &str| Some(text.to_string());
+        let proves = |bundle_id: &str, team_id: &str| {
+            AppIdentity::proved_by(signature(Some(bundle_id), Some(team_id), false)).is_some()
+        };
 
-        assert_eq!(
-            AppIdentity::checked(id("com.apple.iCal"), None, true),
-            Some(AppIdentity {
-                bundle_id: id("com.apple.iCal"),
-                team_id: None,
-                apple: true,
-            })
-        );
-        assert!(AppIdentity::checked(None, id("A1B2C3D4E5"), false).is_some());
-        assert!(AppIdentity::checked(id("com.example.x_y-z"), None, false).is_some());
-
+        assert!(proves("com.example.x_y-z", "A1B2C3D4E5"));
         for bad in [
             "",
             "com.example\nforged",
@@ -719,28 +735,51 @@ mod tests {
             "com.\u{1b}x",
             "com.é",
         ] {
-            assert_eq!(AppIdentity::checked(id(bad), None, false), None, "{bad:?}");
-            assert_eq!(
-                AppIdentity::checked(id("com.example"), id(bad), false),
-                None,
-                "team {bad:?}"
-            );
+            assert!(!proves(bad, "A1B2C3D4E5"), "{bad:?}");
+            assert!(!proves("com.example", bad), "team {bad:?}");
         }
+        assert!(!proves(&"a".repeat(MAX_ID_BYTES + 1), "A1B2C3D4E5"));
+        assert!(proves(&"a".repeat(MAX_ID_BYTES), "A1B2C3D4E5"));
+    }
+
+    // An ad-hoc signature is valid and seals whatever bundle id its author typed.
+    // Only Apple's anchor or a team vouches for one, so with neither nothing is
+    // proved, and any identity's bundle id was sealed by Apple or by a team.
+    #[test]
+    fn a_signature_neither_apple_nor_a_team_vouches_for_proves_nothing() {
+        let calendar = Some("com.apple.iCal");
+
         assert_eq!(
-            AppIdentity::checked(Some("a".repeat(MAX_ID_BYTES + 1)), None, false),
+            AppIdentity::proved_by(signature(calendar, None, false)),
             None
         );
-        assert!(AppIdentity::checked(Some("a".repeat(MAX_ID_BYTES)), None, false).is_some());
+        assert_eq!(AppIdentity::proved_by(signature(None, None, false)), None);
+        assert!(AppIdentity::proved_by(signature(calendar, None, true)).is_some());
+        assert!(AppIdentity::proved_by(signature(None, Some("A1B2C3D4E5"), false)).is_some());
+    }
+
+    // The rule holds above the seam, for whatever reads the signatures: an ad-hoc
+    // one a reader is handed is reported as no identity.
+    #[test]
+    fn an_ad_hoc_signature_is_read_as_no_identity() {
+        let ad_hoc = signature(Some("com.apple.iCal"), None, false);
+        let scripted = Scripted::new(vec![(7, ad_hoc), (8, signed("com.example.notes"))]);
+        let reader = Reader::within(scripted, ARRIVAL);
+
+        let identities = reader
+            .each([7, 8], &gate(), None)
+            .expect("nothing stopped it");
+
+        assert_eq!(identities[&7], None);
+        assert_eq!(identities[&8], proved("com.example.notes"));
     }
 
     #[test]
     fn the_wire_names_all_three_fields_or_null() {
+        let calendar = AppIdentity::proved_by(signature(Some("com.apple.iCal"), None, true));
+
         assert_eq!(
-            wire(Some(&AppIdentity {
-                bundle_id: Some("com.apple.iCal".to_string()),
-                team_id: None,
-                apple: true,
-            })),
+            wire(calendar.as_ref()),
             json!({ "bundle_id": "com.apple.iCal", "team_id": null, "apple": true })
         );
         assert_eq!(wire(None), Value::Null);

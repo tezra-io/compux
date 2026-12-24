@@ -1026,16 +1026,20 @@ The third window calls itself Calendar too, and its process proved nothing.
 | Field | Meaning |
 |---|---|
 | `bundle_id` | The `CFBundleIdentifier` of the Info.plist the signature seals. `null` for code that is no bundle (a command-line tool). |
-| `team_id` | The team that signed the code. `null` for Apple's own code and for an ad-hoc signature. |
+| `team_id` | The team that signed the code. `null` only for Apple's own code, whose `apple` is then `true`. |
 | `apple` | The code satisfies `anchor apple`: Apple signed it as its own, as it signs the system's applications. A Mac App Store or Developer ID signature is `false`, Apple's applications from the Mac App Store included (Xcode answers its team). |
 
 - **How it is read (macOS).** From the process, by its pid: the Security framework finds the code the process runs
   and validates it dynamically, the code directory on disk (the Info.plist included) against the hash the kernel
   loaded the process under, with no network access, so no revocation is checked online. Then `anchor apple` is
   checked and the signing information read. Nothing is taken from a title, a name, a path or LaunchServices.
+- **Apple or a team vouches for it.** An identity is sent only where the code satisfies `anchor apple` or carries a
+  team id. An ad-hoc signature is valid, and seals whatever bundle id its author typed, so it proves nothing. The
+  `bundle_id` of any identity was therefore sealed by Apple or by a team Apple issued a certificate to.
 - **`null`** means nothing was proved, and a policy reads it as unknown, never as a match. It is `null` where:
   - the signature cannot be read or is not valid: unsigned code, code that is not what its signature seals, an
     application updated on disk since it started (until it starts again);
+  - neither Apple nor a team vouches for it: an ad-hoc signature, as a locally built program carries;
   - an id is not one an identifier can be (empty, longer than 255 bytes, or anything but printable ASCII). An id is
     never altered to fit, and never sent without the rest;
   - the window names no process;

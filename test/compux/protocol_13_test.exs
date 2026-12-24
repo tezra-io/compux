@@ -36,6 +36,16 @@ defmodule Compux.Protocol13Test do
       assert Protocol.identity(row(tool)) == {:ok, tool}
     end
 
+    # The helper proves an identity only where Apple's anchor or a team vouches
+    # for its bundle id, so one with neither is a helper this library does not
+    # speak to, never a bundle id to trust.
+    test "an identity neither Apple nor a team vouches for is refused" do
+      ad_hoc = %{"bundle_id" => "com.apple.iCal", "team_id" => nil, "apple" => false}
+
+      assert {:error, reason} = Protocol.identity(row(ad_hoc))
+      assert reason =~ "identity"
+    end
+
     test "null is an identity nothing proved" do
       assert Protocol.identity(row(nil)) == {:ok, nil}
     end
