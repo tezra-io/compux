@@ -712,7 +712,6 @@ impl Drop for Supervisor {
 /// A badge a test writes down: it records every state line, answers presses on
 /// demand, and counts its own starts and stops.
 #[cfg(test)]
-#[derive(Default)]
 pub struct Scripted {
     /// The `Arc` the test holds, as each child it spawns refers back to it.
     me: std::sync::Weak<Scripted>,
@@ -728,11 +727,19 @@ pub struct Scripted {
 
 #[cfg(test)]
 impl Scripted {
+    /// The only way one is made: its children reach it through `me`, which only
+    /// `Arc::new_cyclic` can fill.
     pub fn new() -> Arc<Scripted> {
         Arc::new_cyclic(|me| Scripted {
             me: me.clone(),
+            lines: Mutex::new(Vec::new()),
+            stops: Mutex::new(0),
+            running: Mutex::new(false),
             present: Mutex::new(true),
-            ..Scripted::default()
+            spawns: Mutex::new(0),
+            refuse: Mutex::new(None),
+            writes_fail: Mutex::new(false),
+            buttons: Mutex::new(None),
         })
     }
 
