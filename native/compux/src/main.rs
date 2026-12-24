@@ -11852,6 +11852,51 @@ mod tests {
         assert!(app.performed().is_empty());
     }
 
+    // A wait that cannot watch the application (M119) ends with why, in the code an
+    // accessibility message that failed carries, before it reads anything; it never
+    // looks at the poll instead. After an input, the receipt still says the input
+    // went out.
+    #[test]
+    fn a_wait_that_cannot_watch_the_application_says_why() {
+        let gate = Gate::new("boot-1".to_string(), StepClock::new());
+        let app = controls_app();
+        let (mut worker, observation) = worker_listing(&gate, &app);
+        let script = Rc::new(std::cell::RefCell::new(ax::Announcing {
+            refuses: Some(ax::Refusal::new(
+                false,
+                "could not watch the application for AXCreated (AXError -25211)",
+            )),
+            ..ax::Announcing::default()
+        }));
+        app.announces(&script);
+        let never = || {
+            Box::new(
+                semantic::parse_until(&json!({"kind": "appears", "name": "Never"}), true)
+                    .expect("a condition"),
+            )
+        };
+
+        let walks = app.walks();
+        let mut waiting = running("wait_for", None);
+        waiting.observation_id = Some(observation.id.clone());
+        waiting.until = Some(never());
+        let refused = served(&waiting, &gate, &mut worker);
+        assert_eq!(refused["error"], json!("ax_action_failed"), "{refused}");
+        let detail = refused["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("AXCreated") && detail.contains("-25211"),
+            "{detail}"
+        );
+        assert_eq!(app.walks(), walks, "nothing was read");
+
+        let mut typing = verb_at("type", &observation, "e2", json!({"text": "!"}));
+        typing.check = wire::Check::Semantic;
+        typing.until = Some(never());
+        let typed = served(&typing, &gate, &mut worker);
+        assert_eq!(typed["error"], json!("ax_action_failed"), "{typed}");
+        assert_eq!(typed["receipt"]["dispatch"], json!("sent"));
+    }
+
     // A met wait for something to appear lists what matched, with references in a
     // new observation, exactly as `elements` lists controls.
     #[test]

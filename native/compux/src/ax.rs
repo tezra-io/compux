@@ -41,7 +41,11 @@
 //! holds the owner's pid AND that process's start time, and nothing is pressed
 //! before both still answer the same ([`Ax::process_started_at`]).
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::rc::Rc;
+
+use crate::gate::Clock;
 
 /// The AX action this build can perform. One name, because `actions` on the wire
 /// lists only what is really implemented — a caller that reads `press` there and
@@ -567,6 +571,48 @@ pub trait Ax {
     /// its own: for a scan that keeps what it found, of an element its caller only
     /// lends it. `None` when the handle names nothing held.
     fn retain_again(&self, owner: &Rc<dyn Ax>, handle: Handle) -> Option<Retained>;
+
+    /// What one condition wait on this application parks on between its looks,
+    /// subscribed before it is returned, so a look made after it misses nothing the
+    /// application announces. macOS watches the application's accessibility
+    /// notifications; a platform this build watches nothing on answers
+    /// [`Unwatched`]. A refusal is why it could not subscribe, and ends the wait.
+    fn watch(&self, pid: i32) -> Result<Box<dyn Watch>, Refusal>;
+}
+
+/// What a condition wait parks on between two looks (M119): the application's own
+/// announcements that something changed, where the platform has them.
+///
+/// An announcement is a hint and never an answer. It only brings the next look
+/// forward, and only a look proves the condition, so one that never comes costs
+/// latency and nothing else: the wait's tick still looks. A watch belongs to one
+/// wait, and dropping it unsubscribes, on every way out of the wait.
+pub trait Watch {
+    /// Whether anything is announced at all. A watch that hears nothing leaves the
+    /// wait looking at its poll, as a wait looked before there were watches.
+    fn announces(&self) -> bool;
+
+    /// Wait up to `ms` on `clock`, back at the first announcement when `wake`.
+    /// Whether anything was announced since the last park, a look's own time
+    /// included.
+    fn park(&mut self, ms: u64, clock: &dyn Clock, wake: bool) -> Result<bool, Refusal>;
+}
+
+/// The watch of a platform this build watches nothing on: no announcement ever
+/// comes, and a park is a sleep.
+#[cfg(any(not(target_os = "macos"), test))]
+pub struct Unwatched;
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl Watch for Unwatched {
+    fn announces(&self) -> bool {
+        false
+    }
+
+    fn park(&mut self, ms: u64, clock: &dyn Clock, _wake: bool) -> Result<bool, Refusal> {
+        clock.sleep(ms);
+        Ok(false)
+    }
 }
 
 /// One application's windows, retained through the platform that made them — which
@@ -887,19 +933,22 @@ pub fn switched(code: i32, read_back: Option<bool>) -> Switched {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{
-        Ax, Expander, Facts, Focus, Frame, Handle, Refusal, Retained, Route, Routes, States,
-        Switched, Unread, Write, CANNOT_COMPLETE, INVALID_UI_ELEMENT, READ_TIMEOUT_MS,
+        Ax, Clock, Expander, Facts, Focus, Frame, Handle, Refusal, Retained, Route, Routes, States,
+        Switched, Unread, Watch, Write, CANNOT_COMPLETE, INVALID_UI_ELEMENT, READ_TIMEOUT_MS,
     };
     use core_foundation::array::CFArray;
     use core_foundation::base::{CFType, CFTypeRef, TCFType};
     use core_foundation::boolean::CFBoolean;
     use core_foundation::number::CFNumber;
+    use core_foundation::runloop::{CFRunLoop, CFRunLoopRunResult, CFRunLoopSource};
     use core_foundation::string::{CFString, CFStringRef};
+    use std::cell::Cell;
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// A control's own action list is a handful of names; anything longer is a
     /// broken accessibility implementation, not a control with opinions.
@@ -907,6 +956,10 @@ mod mac {
 
     type AXUIElementRef = CFTypeRef;
     type CFIndex = isize;
+    // As `capture` declares them, so the two declarations of one symbol agree.
+    type AXObserverRef = *mut c_void;
+    type AXObserverCallback =
+        extern "C" fn(AXObserverRef, AXUIElementRef, CFStringRef, *mut c_void);
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
@@ -968,6 +1021,26 @@ mod mac {
         fn AXValueGetValue(value: CFTypeRef, the_type: u32, out: *mut c_void) -> bool;
         fn AXValueGetType(value: CFTypeRef) -> u32;
         fn AXValueGetTypeID() -> usize;
+        // A wait's observer (M119). Creating one is local; each registration and
+        // removal is a message to the application.
+        fn AXObserverCreate(
+            application: i32,
+            callback: AXObserverCallback,
+            out_observer: *mut AXObserverRef,
+        ) -> i32;
+        fn AXObserverAddNotification(
+            observer: AXObserverRef,
+            element: AXUIElementRef,
+            notification: CFStringRef,
+            refcon: *mut c_void,
+        ) -> i32;
+        fn AXObserverRemoveNotification(
+            observer: AXObserverRef,
+            element: AXUIElementRef,
+            notification: CFStringRef,
+        ) -> i32;
+        // Get rule: the observer owns the source.
+        fn AXObserverGetRunLoopSource(observer: AXObserverRef) -> *mut c_void;
     }
 
     /// `_AXUIElementGetWindow`: the window server's id for an accessibility window.
@@ -1089,8 +1162,10 @@ mod mac {
     /// The real desktop's accessibility API.
     pub struct Real {
         registry: Mutex<Registry>,
-        /// Every message this reader has sent to an application (M7).
-        messages: AtomicU64,
+        /// Every message this reader has sent to an application (M7), a wait's
+        /// observer's included: shared with it, so the messages it sends when it is
+        /// dropped are counted too.
+        messages: Arc<AtomicU64>,
         /// [`SHAPE`] as the attribute array one batched read sends, built once
         /// rather than seven strings and an array per node.
         shape: CFArray<CFString>,
@@ -1121,7 +1196,7 @@ mod mac {
             }
             Real {
                 registry: Mutex::default(),
-                messages: AtomicU64::new(0),
+                messages: Arc::new(AtomicU64::new(0)),
                 shape: names(&SHAPE),
                 states: names(&STATES),
                 states_on: names(&STATES_ON),
@@ -1659,6 +1734,10 @@ mod mac {
             let element = self.element(handle)?;
             Some(Retained::new(self.hold(&element), owner.clone()))
         }
+
+        fn watch(&self, pid: i32) -> Result<Box<dyn Watch>, Refusal> {
+            Ok(Box::new(Observer::subscribe(pid, self.messages.clone())?))
+        }
     }
 
     impl Real {
@@ -2160,9 +2239,296 @@ mod mac {
         )
     }
 
+    // --- the observer one wait parks on (M119) ---------------------------------
+
+    /// What a wait subscribes to on the application: what can change a condition of
+    /// each kind a wait reads (§5.1) — a control created, destroyed, renamed or
+    /// re-valued, a list or layout that moved, a window, sheet or menu that opened or
+    /// closed, and focus. Being enabled has no notification of its own: a wait for
+    /// one is answered by the tick, or by whatever else the change moved.
+    const WAKES: [&str; 12] = [
+        "AXCreated",
+        "AXUIElementDestroyed",
+        "AXValueChanged",
+        "AXTitleChanged",
+        "AXLayoutChanged",
+        "AXRowCountChanged",
+        "AXWindowCreated",
+        "AXSheetCreated",
+        "AXMenuOpened",
+        "AXMenuClosed",
+        "AXFocusedWindowChanged",
+        "AXFocusedUIElementChanged",
+    ];
+
+    /// AXError `kAXErrorNotificationUnsupported`: the application never posts it.
+    const NOTIFICATION_UNSUPPORTED: i32 = -25207;
+
+    /// The run loop mode a wait parks in. Its own, so its observer's source runs
+    /// only while the wait parks, and nothing else of this thread's runs then.
+    const WAIT_MODE: &str = "compux.wait";
+
+    /// One wait's observer of one application.
+    ///
+    /// Its source sits on the run loop of the thread that runs the wait — the
+    /// worker, which runs nothing else meanwhile — in [`WAIT_MODE`], and that
+    /// thread runs it only while the wait parks. So no thread is started for a
+    /// wait, the callback runs on the wait's own thread, and nothing outlives the
+    /// wait: dropping this unsubscribes, whichever way the wait ended.
+    struct Observer {
+        /// First, so the source is off the run loop before anything its callback
+        /// could reach is released.
+        parked: Parked,
+        observer: CFType,
+        app: CFType,
+        subscribed: Vec<&'static str>,
+        /// Set by the callback, cleared by each park that reads it.
+        heard: Box<Cell<bool>>,
+        messages: Arc<AtomicU64>,
+    }
+
+    impl Observer {
+        /// Subscribe to [`WAKES`] on the application before anything is read.
+        ///
+        /// A name the application never posts, or an application that is gone, is
+        /// not subscribed to: a change only it would announce is found by the
+        /// wait's tick, and a look reads an application that quit as it always
+        /// did. Every other refusal ends the wait, and the detail names it.
+        fn subscribe(pid: i32, messages: Arc<AtomicU64>) -> Result<Observer, Refusal> {
+            let app = application_element(pid).ok_or_else(|| {
+                Refusal::new(false, format!("no application with pid {pid} to watch"))
+            })?;
+            let mut raw: AXObserverRef = std::ptr::null_mut();
+            let code = unsafe { AXObserverCreate(pid, heard, &mut raw) };
+            if code != 0 || raw.is_null() {
+                return Err(Refusal::new(
+                    false,
+                    format!("could not observe the application (AXObserverCreate: AXError {code})"),
+                ));
+            }
+            // SAFETY: a +1 reference the create rule hands over, checked non-null.
+            let observer = unsafe { CFType::wrap_under_create_rule(raw.cast_const()) };
+            let source = unsafe { AXObserverGetRunLoopSource(raw) };
+            if source.is_null() {
+                return Err(Refusal::new(
+                    false,
+                    "the application's observer has no run loop source",
+                ));
+            }
+            // SAFETY: the observer's own source, checked non-null, retained here for
+            // as long as it is on the run loop.
+            let source = unsafe { CFRunLoopSource::wrap_under_get_rule(source.cast()) };
+            let mut watching = Observer {
+                parked: Parked::new(source),
+                observer,
+                app,
+                subscribed: Vec::new(),
+                heard: Box::new(Cell::new(false)),
+                messages,
+            };
+            unsafe { prepare(&watching.app, READ_TIMEOUT_MS) };
+            for name in WAKES {
+                if !watching.subscribe_to(name)? {
+                    break;
+                }
+            }
+            Ok(watching)
+        }
+
+        /// One registration. `false` once the application is gone, when nothing
+        /// more can be subscribed to.
+        fn subscribe_to(&mut self, name: &'static str) -> Result<bool, Refusal> {
+            let notification = CFString::new(name);
+            let refcon: *const Cell<bool> = &*self.heard;
+            self.messages.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the observer and the element are live CF objects this holds;
+            // `refcon` is the boxed flag, which outlives the source (`parked`).
+            let code = unsafe {
+                AXObserverAddNotification(
+                    self.observer.as_CFTypeRef().cast_mut(),
+                    self.app.as_CFTypeRef(),
+                    notification.as_concrete_TypeRef(),
+                    refcon.cast_mut().cast(),
+                )
+            };
+            match code {
+                0 => {
+                    self.subscribed.push(name);
+                    Ok(true)
+                }
+                NOTIFICATION_UNSUPPORTED => Ok(true),
+                INVALID_UI_ELEMENT => Ok(false),
+                code => Err(Refusal::new(
+                    code == CANNOT_COMPLETE,
+                    format!("could not watch the application for {name} (AXError {code})"),
+                )),
+            }
+        }
+    }
+
+    /// Called on the wait's own thread, inside a park, for each notification the
+    /// application posts. It only marks that something changed.
+    extern "C" fn heard(
+        _observer: AXObserverRef,
+        _element: AXUIElementRef,
+        _notification: CFStringRef,
+        refcon: *mut c_void,
+    ) {
+        // SAFETY: `refcon` is the observer's boxed flag, alive while its source is
+        // on the run loop, and only this thread runs that source.
+        unsafe { (*refcon.cast::<Cell<bool>>()).set(true) };
+    }
+
+    impl Watch for Observer {
+        fn announces(&self) -> bool {
+            true
+        }
+
+        fn park(&mut self, ms: u64, _clock: &dyn Clock, wake: bool) -> Result<bool, Refusal> {
+            self.parked.run(ms, wake)?;
+            Ok(self.heard.replace(false))
+        }
+    }
+
+    impl Drop for Observer {
+        /// Unsubscribe what was subscribed, stopping at the first removal that
+        /// cannot land: an application that quit or stopped answering would only
+        /// spend a timeout on each. Releasing the observer then closes its port, so
+        /// nothing it was still subscribed to reaches this process again.
+        fn drop(&mut self) {
+            for name in &self.subscribed {
+                let notification = CFString::new(name);
+                self.messages.fetch_add(1, Ordering::Relaxed);
+                // SAFETY: as at `subscribe_to`.
+                let code = unsafe {
+                    AXObserverRemoveNotification(
+                        self.observer.as_CFTypeRef().cast_mut(),
+                        self.app.as_CFTypeRef(),
+                        notification.as_concrete_TypeRef(),
+                    )
+                };
+                match code {
+                    0 => {}
+                    INVALID_UI_ELEMENT | CANNOT_COMPLETE => break,
+                    code => eprintln!("compux: wait: {name} removal refused (AXError {code})"),
+                }
+            }
+        }
+    }
+
+    /// A source on this thread's run loop in [`WAIT_MODE`], taken off it when this
+    /// is dropped.
+    struct Parked {
+        run_loop: CFRunLoop,
+        source: CFRunLoopSource,
+        mode: CFString,
+    }
+
+    impl Parked {
+        fn new(source: CFRunLoopSource) -> Parked {
+            let parked = Parked {
+                run_loop: CFRunLoop::get_current(),
+                source,
+                mode: CFString::new(WAIT_MODE),
+            };
+            parked
+                .run_loop
+                .add_source(&parked.source, parked.mode.as_concrete_TypeRef());
+            parked
+        }
+
+        /// Run this thread's run loop in [`WAIT_MODE`] for up to `ms`, back after
+        /// the first source it handles when `wake`. A loop with nothing in the mode
+        /// returns at once, which would leave the wait deaf: that is a refusal.
+        fn run(&self, ms: u64, wake: bool) -> Result<(), Refusal> {
+            let ran = CFRunLoop::run_in_mode(
+                self.mode.as_concrete_TypeRef(),
+                Duration::from_millis(ms),
+                wake,
+            );
+            match ran {
+                CFRunLoopRunResult::Finished => Err(Refusal::new(
+                    false,
+                    "the wait's observer is no longer on its run loop",
+                )),
+                CFRunLoopRunResult::Stopped
+                | CFRunLoopRunResult::TimedOut
+                | CFRunLoopRunResult::HandledSource => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for Parked {
+        fn drop(&mut self) {
+            self.run_loop
+                .remove_source(&self.source, self.mode.as_concrete_TypeRef());
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+        use core_foundation::base::kCFAllocatorDefault;
+        use core_foundation::runloop::{
+            CFRunLoopSourceContext, CFRunLoopSourceCreate, CFRunLoopSourceSignal,
+        };
+
+        extern "C" fn performed(info: *const c_void) {
+            // SAFETY: `info` is the test's boxed flag, alive for the whole test.
+            unsafe { (*info.cast::<Cell<bool>>()).set(true) };
+        }
+
+        // A wait parks in a run loop mode of its own on the thread that runs it: a
+        // source signalled there is handled by the park, which ends at it when it
+        // wakes on one and runs out its time when it does not; a mode with nothing
+        // in it is a refusal, never a park that hears nothing; and dropping the
+        // guard takes the source off the run loop. No accessibility call is made:
+        // the source is a plain one the test signals.
+        #[test]
+        fn a_park_runs_its_own_mode_and_its_guard_takes_the_source_off() {
+            let flag = Box::new(Cell::new(false));
+            let info: *const Cell<bool> = &*flag;
+            let mut context = CFRunLoopSourceContext {
+                version: 0,
+                info: info.cast_mut().cast(),
+                retain: None,
+                release: None,
+                copyDescription: None,
+                equal: None,
+                hash: None,
+                schedule: None,
+                cancel: None,
+                perform: performed,
+            };
+            // SAFETY: a version-0 source, +1 from the create rule.
+            let source = unsafe {
+                CFRunLoopSource::wrap_under_create_rule(CFRunLoopSourceCreate(
+                    kCFAllocatorDefault,
+                    0,
+                    &mut context,
+                ))
+            };
+            let mode = CFString::new(WAIT_MODE);
+            let parked = Parked::new(source.clone());
+
+            unsafe { CFRunLoopSourceSignal(source.as_concrete_TypeRef()) };
+            parked.run(10_000, true).expect("a park");
+            assert!(flag.replace(false), "the signalled source ran in the park");
+            parked.run(1, false).expect("a park");
+            assert!(!flag.get(), "nothing else was signalled");
+
+            parked
+                .run_loop
+                .remove_source(&source, mode.as_concrete_TypeRef());
+            parked.run(10_000, true).expect_err("nothing left to hear");
+            parked
+                .run_loop
+                .add_source(&source, mode.as_concrete_TypeRef());
+
+            drop(parked);
+            let current = CFRunLoop::get_current();
+            assert!(!current.contains_source(&source, mode.as_concrete_TypeRef()));
+        }
 
         // The teardown ledger is shared with the capture engine (one list, so a
         // panicked observer thread still has its switches undone at process exit).
@@ -2251,7 +2617,8 @@ pub use crate::linux::atspi::Real;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod stub {
     use super::{
-        Ax, Facts, Focus, Handle, Refusal, Retained, Route, Routes, States, Unread, Write,
+        Ax, Facts, Focus, Handle, Refusal, Retained, Route, Routes, States, Unread, Unwatched,
+        Watch, Write,
     };
     use std::rc::Rc;
 
@@ -2388,6 +2755,10 @@ mod stub {
 
         fn retain_again(&self, _owner: &Rc<dyn Ax>, _handle: Handle) -> Option<Retained> {
             None
+        }
+
+        fn watch(&self, _pid: i32) -> Result<Box<dyn Watch>, Refusal> {
+            Ok(Box::new(Unwatched))
         }
     }
 }
@@ -2604,6 +2975,9 @@ struct Recorded {
     no_window_ids: bool,
     /// Every page of children asked for, as `(start, count)`.
     pages: Vec<(usize, usize)>,
+    /// What the application announces to a wait that watches it; nothing
+    /// without a script.
+    announcing: Option<Rc<RefCell<Announcing>>>,
     /// How many uncounted copies of a child list were asked for.
     copies: usize,
     /// The nodes whose value was asked for, in order.
@@ -2680,6 +3054,11 @@ impl Recorder {
     /// start time).
     pub fn set_started_at(&self, started_at: Option<u64>) {
         self.state().started_at = started_at;
+    }
+
+    /// The application announces as `script` says to every wait that watches it.
+    pub fn announces(&self, script: &Rc<RefCell<Announcing>>) {
+        self.state().announcing = Some(script.clone());
     }
 
     /// The next reading of the start time answers as before, and every one after
@@ -3026,6 +3405,102 @@ impl Recorder {
         let value = lagging.value.clone();
         state.lagging = None;
         state.elements[index].value = Some(value);
+    }
+}
+
+/// A scripted application's announcements (tests only), and what the waits that
+/// watched it made of them.
+#[cfg(test)]
+#[derive(Default)]
+pub struct Announcing {
+    /// Nothing is heard at all, as on a platform this build watches nothing on:
+    /// the same script, read at the poll.
+    pub deaf: bool,
+    /// When the application announces a change, on the wait's clock, in any order;
+    /// a time given twice is two announcements.
+    pub at: Vec<u64>,
+    /// What subscribing answers instead of a watch.
+    pub refuses: Option<Refusal>,
+    /// Run while the watch subscribes, before it is handed back: a change that
+    /// lands then, which nothing announces.
+    pub during_subscription: Option<Box<dyn FnOnce()>>,
+    /// Run as every park starts, with the clock's time: a change the application
+    /// makes then, a pause, a window that closes.
+    pub at_park: Option<Box<dyn FnMut(u64)>>,
+    /// Watches made, and how many of them are subscribed still.
+    pub made: usize,
+    pub subscribed: usize,
+    /// Parks, and the parks an announcement ended early.
+    pub parks: usize,
+    pub woken: usize,
+}
+
+#[cfg(test)]
+impl Announcing {
+    /// A watch on this script, subscribed as a platform's is: refused, or counted
+    /// subscribed until it is dropped.
+    pub fn watch(script: &Rc<RefCell<Announcing>>) -> Result<Box<dyn Watch>, Refusal> {
+        let mut announcing = script.borrow_mut();
+        if let Some(refusal) = announcing.refuses.clone() {
+            return Err(refusal);
+        }
+        announcing.made += 1;
+        announcing.subscribed += 1;
+        if let Some(change) = announcing.during_subscription.take() {
+            change();
+        }
+        Ok(Box::new(Announced(script.clone())))
+    }
+}
+
+/// A watch on a scripted application's announcements.
+#[cfg(test)]
+struct Announced(Rc<RefCell<Announcing>>);
+
+#[cfg(test)]
+impl Watch for Announced {
+    fn announces(&self) -> bool {
+        !self.0.borrow().deaf
+    }
+
+    /// Back at the first announcement due by the park's end when `wake`, else at
+    /// its end. Every announcement due by then is heard, and none twice.
+    fn park(&mut self, ms: u64, clock: &dyn Clock, wake: bool) -> Result<bool, Refusal> {
+        let now = clock.now_ms();
+        let mut announcing = self.0.borrow_mut();
+        announcing.parks += 1;
+        if let Some(change) = announcing.at_park.as_mut() {
+            change(now);
+        }
+        if announcing.deaf {
+            clock.sleep(ms);
+            return Ok(false);
+        }
+        let first = announcing
+            .at
+            .iter()
+            .copied()
+            .filter(|at| *at <= now + ms)
+            .min();
+        let until = match first {
+            Some(at) if wake => at.max(now),
+            _ => now + ms,
+        };
+        clock.sleep(until - now);
+        let before = announcing.at.len();
+        announcing.at.retain(|at| *at > until);
+        let heard = announcing.at.len() < before;
+        if heard && wake {
+            announcing.woken += 1;
+        }
+        Ok(heard)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Announced {
+    fn drop(&mut self) {
+        self.0.borrow_mut().subscribed -= 1;
     }
 }
 
@@ -3450,6 +3925,14 @@ impl Ax for Recorder {
         let mut state = self.state();
         let slot = *state.held.get(&handle.0)?;
         Some(Recorder::retain(&mut state, slot, owner))
+    }
+
+    fn watch(&self, _pid: i32) -> Result<Box<dyn Watch>, Refusal> {
+        let script = self.state().announcing.clone();
+        match script {
+            Some(script) => Announcing::watch(&script),
+            None => Ok(Box::new(Unwatched)),
+        }
     }
 }
 

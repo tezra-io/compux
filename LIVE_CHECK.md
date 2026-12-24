@@ -2391,8 +2391,9 @@ Reload, list it at once, and wait:
 ```
 
 `met` is `true` and `waited_ms` is between about 1000 and 2000. Reload and wait
-again with `"timeout_ms":500`: `met` is `false`, `looks` is 6, and there is no
-`deadline_cut`. Reload once more and send the wait with `"deadline_ms":1000`
+again with `"timeout_ms":500`: `met` is `false`, `looks` is 3 when nothing in the
+page announced a change (6 at most; 6 on Linux, which looks every 100 ms), and there
+is no `deadline_cut`. Reload once more and send the wait with `"deadline_ms":1000`
 and `"timeout_ms":5000` beside it: `met` is `false` and `"deadline_cut": true`,
 because the request's own deadline ended it.
 

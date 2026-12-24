@@ -55,7 +55,7 @@ use super::vocabulary::{
 use super::{bus, session};
 use crate::ax::{
     self, Active, Ax, Facts, Focus, Frame, Handle, Identity, Refusal, Retained, Route, Routes,
-    States, Unread, Write,
+    States, Unread, Unwatched, Watch, Write,
 };
 use crate::roles;
 
@@ -1601,6 +1601,12 @@ impl Ax for Real {
         let at = self.address(handle)?;
         let place = self.place(handle)?;
         Some(self.mint_one(owner, at, place))
+    }
+
+    /// Nothing is watched here: a wait looks at its poll, as it always has.
+    /// Subscribing to AT-SPI's events is a change of its own (M119).
+    fn watch(&self, _pid: i32) -> Result<Box<dyn Watch>, Refusal> {
+        Ok(Box::new(Unwatched))
     }
 }
 

@@ -538,9 +538,21 @@ One object, used by `wait_for` (§5.3) and by an action's check (§5.2):
   An `observation_id` that listed no controls (a screenshot's) names none of them: `stale_element`. A request
   naming a target reads only a control listed while that window was bound (§4.8): another is `stale_element`.
 
-How it is read: a look every 100 ms, each look at most 1.5 s (the walk's own budget), until the condition holds or
-`timeout_ms` has passed; at most `timeout_ms / 100 + 1` looks. It never sends input. A pause ends it at once
-(`cancelled`).
+How it is read: looks, each at most 1.5 s (the walk's own budget), until the condition holds or `timeout_ms` has
+passed; at most `timeout_ms / 100 + 1` looks, never two within 100 ms, and the last at the deadline. It never sends
+input. A pause ends it at once (`cancelled`).
+
+- **macOS** watches the application for the wait. Before the first look it subscribes to the application's
+  accessibility notifications (a control created, destroyed, renamed or changing value; a layout or a list that
+  changed; a window, sheet or menu that opened or closed; focus), and it unsubscribes when the wait ends, however it
+  ends. A notification brings the next look forward to 25 ms after it, so a burst is one look; with nothing
+  announced a look comes every 250 ms, which is how long a change the application does not announce waits at worst
+  (being `enabled` has no notification of its own). A notification is only a reason to look: only a look says the
+  condition holds. A wait that cannot subscribe ends before it reads anything, refused `ax_action_failed`, or
+  `ax_timed_out` when the application took the subscription and did not answer; the detail names the notification
+  and the AXError. A notification the application never posts, and an application that has quit, are not refusals:
+  the 250 ms look covers them.
+- **Linux** looks every 100 ms.
 
 **The request's deadline.** A wait never outlives the request that asked for it. The wait is the smaller of
 `timeout_ms` and what is left of the request's `deadline_ms` (less 250 ms for the reply to travel), and each look's
@@ -806,8 +818,8 @@ Every `error` code protocol 13 answers; protocol 13 adds `visual_binding_require
 | `ax_action_unsupported` | The control has no route for this verb. Nothing sent, nothing clicked instead. |
 | `state_unreadable` | A verb could not read the state it acts from, so it could not decide whether or how to act. Nothing sent. That state is a toggle's or an expander's; on Linux also a scroll bar's range (or one that reads as no range), a field's selection or caret before `type`, and an item's place in its container before `select`. On Linux the reads before a write are held to the verb's own time: reads that use it up end the verb here too. |
 | `focus_refused` | `focus` on a control whose window is not the active one. Nothing sent. |
-| `ax_action_failed` | The application refused the message. Nothing went out. |
-| `ax_timed_out` | The message went out and no answer came; never repeated. |
+| `ax_action_failed` | The application refused the message. Nothing went out. On macOS also a wait that could not subscribe to the application's notifications (§5.1): it read nothing, and an action's receipt still says whether its input went out. |
+| `ax_timed_out` | The message went out and no answer came; never repeated. On macOS also a wait whose subscription the application took and did not answer (§5.1). |
 | `scope_not_found` | An `elements` scope has no root: no focused window, nothing focused, no menu or dialog open, focus or the only menu or dialog in another window than the bound one (§2.1), or the scan for a menu or dialog stopped before it finished (the detail says which). A condition reads such a scope as empty instead (§5.1), and one a scan stopped short of as unproven. |
 | `accessibility_unavailable` | A build with no accessibility API (neither macOS nor Linux) was asked to read or act on controls. |
 | `ambiguous_element` | Linux: re-validation found several candidates for one reference. |
