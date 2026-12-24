@@ -1032,7 +1032,9 @@ The third window calls itself Calendar too, and its process proved nothing.
 - **How it is read (macOS).** From the process, by its pid: the Security framework finds the code the process runs
   and validates it dynamically, the code directory on disk (the Info.plist included) against the hash the kernel
   loaded the process under, with no network access, so no revocation is checked online. Then `anchor apple` is
-  checked and the signing information read. Nothing is taken from a title, a name, a path or LaunchServices.
+  checked and the signing information read. Nothing is taken from a title, a name, a path or LaunchServices. The
+  no-network flag (`kSecCSNoNetworkAccess`) is assumed to be accepted on macOS 13, the oldest system the helper
+  supports; a system that refused it would fail every check and answer `null`, never reach the network.
 - **Apple or a team vouches for it.** An identity is sent only where the code satisfies `anchor apple` or carries a
   team id. An ad-hoc signature is valid, and seals whatever bundle id its author typed, so it proves nothing. The
   `bundle_id` of any identity was therefore sealed by Apple or by a team Apple issued a certificate to.
@@ -1043,16 +1045,32 @@ The third window calls itself Calendar too, and its process proved nothing.
   - an id is not one an identifier can be (empty, longer than 255 bytes, or anything but printable ASCII). An id is
     never altered to fit, and never sent without the rest;
   - the window names no process;
-  - its process's read had not answered 500 ms into the request (a disk that does not answer), or 64 reads were
-    still running when it was asked;
+  - its process's read had not answered 500 ms into the request, or by the request's deadline if that came first
+    (a disk that does not answer);
+  - a read of its process from an earlier request is still running, or 64 reads were when it was asked;
   - on Linux (X11), always. A window's `_NET_WM_PID` and `WM_CLASS` are properties its client writes for itself, and
     nothing the X server holds ties a window to code that can be checked, so an identity read from them would be the
     name again.
 - **Per request.** A listing reads each distinct process once, all at the same time, and keeps nothing for the next
-  request: a pid is reused. It waits at most 500 ms for its identities and then answers, a row not yet proved
-  `null`.
+  request: a pid is reused. It waits at most 500 ms for its identities, less where the request's `deadline_ms` ends
+  first, and then answers, a row not yet proved `null`. A Stop (or a pause) ends the wait, and the listing or the
+  selection is refused `cancelled`. A process is read by one read at a time: while one runs, a later request answers
+  it `null` and starts no other, so a process whose read never returns holds one read, not every identity.
 - **At selection** the identity is read again, from the bound process, once the binding holds the window and that
   process's start time; a row's `identity` is what was true when it was listed. A process that is no longer the one
   the binding took once its identity has been read (it quit, and its pid may be another's) is refused
   `target_unavailable`, and nothing is bound. A policy on the application holds to the `select_target` reply's
   `identity`.
+- **What it does not prove.** Dynamic validity proves the program the process runs, its main executable as the
+  kernel loaded it; it does not prove what that program reads or lets in after:
+  - bundle resources it loads as data, which may have been changed since it was signed (a modified Electron
+    `app.asar` leaves the signature valid);
+  - libraries injected into an application built without the hardened runtime and library validation, which run
+    under its identity;
+  - what an Apple-signed host runs for others: `apple: true` is as true of a script interpreter Apple signs as of
+    Calendar, whoever wrote the script it runs;
+  - a program replaced in place: a process that execs another keeps its pid and its start time, so an identity read
+    before the exec is not read again and the fence at selection cannot see it. Reading by audit token would close
+    this, but no route an unprivileged helper may take leads from a pid to one.
+
+  No field says any of these; a policy that needs them needs more than `identity`.
