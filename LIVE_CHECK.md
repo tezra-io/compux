@@ -3390,9 +3390,9 @@ Screen Recording at any point: this session captures nothing.
 Bind the fixture app's window semantic again, then:
 
 ```sh
-{"action":"screenshot","target_id":"t1"}
-{"action":"left_click","target_id":"t1","element_ref":"e1"}
-{"action":"key","target_id":"t1","chord":"cmd+s"}
+{"action":"screenshot","target_id":"<its target_id>"}
+{"action":"left_click","target_id":"<its target_id>","element_ref":"e1"}
+{"action":"key","target_id":"<its target_id>","chord":"cmd+s"}
 ```
 
 Each is refused `visual_binding_required` with a detail that says to work by
@@ -3404,7 +3404,7 @@ nothing is typed.
 ## 4. A press, by name (ACTS ON THE FIXTURE)
 
 ```sh
-{"action":"press","target_id":"t1","element_ref":"<the fixture button's reference>"}
+{"action":"press","target_id":"<its target_id>","element_ref":"<the fixture button's reference>"}
 ```
 
 `/tmp/fixture.json` records the press. The receipt says `"input_method": "ax"`
@@ -3416,7 +3416,7 @@ With the fixture window still bound, turn the launching terminal off in System
 Settings, Privacy & Security, Accessibility, and on the same sidecar:
 
 ```sh
-{"action":"elements","target_id":"t1"}
+{"action":"elements","target_id":"<its target_id>"}
 ```
 
 It must be refused **`ax_binding_unavailable`**, never `target_unavailable`: the
@@ -3431,7 +3431,7 @@ running helper is part of what this step records.
 
 ## 6. A hung application, a minimized window, a closed one (no input)
 
-* `kill -STOP <the fixture's pid>`, then `{"action":"elements","target_id":"t1"}`:
+* `kill -STOP <the fixture's pid>`, then `{"action":"elements","target_id":"<its target_id>"}`:
   `ax_binding_unavailable`, "did not answer in time". `kill -CONT` it and send the
   line again: it works under the same `target_id`.
 * Minimize the fixture window: `target_minimized`. Bring it back: it works again.

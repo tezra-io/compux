@@ -795,7 +795,7 @@ Every `error` code protocol 13 answers; protocol 13 adds `visual_binding_require
 | `ax_binding_unavailable` | The bound window has no accessibility element to list from. At a semantic `select_target`, not exactly one of the application's accessibility windows names the window's id, and nothing is bound; on a semantic binding, its accessibility window refuses to answer or does not answer in time: the grant withdrawn, or the application hung (§10.2). |
 | `visual_binding_required` | A request naming a semantic binding that needs a picture of the window, a point in one, or the person's pointer and keys (§10.2). Nothing captured, nothing sent. |
 | `semantic_binding_unavailable` | A semantic `select_target` or `windows` where no window is bound semantic: on X11, which binds a window visual only, and on a macOS without `_AXUIElementGetWindow` (§10.2). |
-| `target_binding_unavailable` | Linux: `select_target`, or a semantic `windows`, on a session that can bind no window (any but X11's); `select_target` on an X11 window that names no process (`_NET_WM_PID`), or on one whose process or title is no longer what `windows` listed. |
+| `target_binding_unavailable` | Linux: `select_target`, or a semantic `windows`, on a session that can bind no window (any but X11's); `select_target` on an X11 window that names no process (`_NET_WM_PID`), or on one whose process is no longer what `windows` listed. |
 
 **Controls**
 
