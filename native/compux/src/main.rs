@@ -3469,6 +3469,33 @@ fn desktop(worker: &mut Worker) -> Result<&mut dyn held::Platform, Failure> {
         .map_err(|why| Failure::new("pixels_unavailable", why))
 }
 
+/// The platform a text, a chord or a paste is posted through, to the focus, for a
+/// view that takes keys ([`takes_keys`]).
+#[cfg(target_os = "macos")]
+fn keyboard(view: &View, worker: &mut Worker) -> Result<held::Real, Failure> {
+    takes_keys(view)?;
+    desktop(worker)
+}
+
+#[cfg(target_os = "linux")]
+fn keyboard<'w>(
+    view: &View,
+    worker: &'w mut Worker,
+) -> Result<&'w mut dyn held::Platform, Failure> {
+    takes_keys(view)?;
+    desktop(worker)
+}
+
+/// Keys go to the person's focus, which a semantic binding never sends to:
+/// `before_dispatch` refused this request first, so a semantic view here is a
+/// path around that rule ([`target::unserved`]), never keys posted.
+fn takes_keys(view: &View) -> Result<(), Failure> {
+    match view.bound {
+        Some(target::Live::Semantic) => Err(target::unserved("keys")),
+        Some(target::Live::Visual(_)) | None => Ok(()),
+    }
+}
+
 /// Keys go only into a window that reads ACTIVE on the accessibility bus, and
 /// text only where the layout types every character and the keyboard is neutral.
 /// Each refusal is made before anything is sent. A window is never activated to
@@ -3830,7 +3857,7 @@ fn type_text(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Resul
     // check then shows the window the caller is working in rather than the screen.
     let view = view(request, gate, worker)?;
     ready_for_keys(worker, Some(text))?;
-    let mut platform = Gated::new(gate, desktop(worker)?);
+    let mut platform = Gated::new(gate, keyboard(&view, worker)?);
     platform.text(text)?;
     gate.input_complete();
     // Typing executes at the focus, not at a coordinate: it names no image and
@@ -3854,7 +3881,7 @@ fn key_chord(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Resul
     let view = view(request, gate, worker)?;
     ready_for_keys(worker, None)?;
     // A local for the same reason as `click`: enigo's pacing runs on its drop.
-    let mut platform = Gated::new(gate, desktop(worker)?);
+    let mut platform = Gated::new(gate, keyboard(&view, worker)?);
     key_chord_seq(&mut platform, &mods, main)?;
     gate.input_complete();
 
@@ -4198,7 +4225,7 @@ fn paste(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<Va
     ready_for_keys(worker, None)?;
     // A local for the same reason as `click`: enigo's pacing runs on its drop, and
     // the clipboard handle lived this long too.
-    let mut platform = Gated::new(gate, desktop(worker)?);
+    let mut platform = Gated::new(gate, keyboard(&view, worker)?);
     paste_seq(&mut platform, text)?;
     gate.input_complete();
 
@@ -13189,6 +13216,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Keys go to the person's focus, which a semantic binding never sends to:
+    // `before_dispatch` refuses a text, a chord or a paste on one first, so the
+    // keyboard they would be posted through is a backstop a debug build asserts is
+    // never reached. Nothing is posted: the platform is only asked for.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "past before_dispatch")]
+    fn keys_never_reach_a_semantic_binding() {
+        let gate = idle_gate();
+        let mut worker = idle_worker(&gate);
+        let (display, geometry, _nothing) = no_frame();
+        let semantic = View {
+            on: Some(display),
+            index: 0,
+            geometry: Some(geometry),
+            frames: Rc::new(target::Pictureless),
+            bound: Some(target::Live::Semantic),
+        };
+        let _never = keyboard(&semantic, &mut worker);
     }
 
     // Every reply that looks at the bound window says the binding's mode beside

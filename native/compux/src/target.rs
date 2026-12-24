@@ -193,7 +193,7 @@ impl Live {
     pub fn seen(&self) -> Result<&Seen, Failure> {
         match self {
             Live::Visual(seen) => Ok(seen),
-            Live::Semantic => Err(no_picture()),
+            Live::Semantic => Err(unserved("a picture of the window")),
         }
     }
 }
@@ -454,22 +454,24 @@ pub struct Pictureless;
 
 impl Frames for Pictureless {
     fn capture(&self, _display_id: u32) -> Result<image::RgbaImage, Failure> {
-        Err(no_picture())
+        Err(unserved("a picture of the window"))
     }
 }
 
-/// What a look at a semantic binding's picture answers, and never has to:
-/// `before_dispatch` refuses by name, first, every request a semantic binding does
-/// not serve ([`visual_required`]). A debug build stops here, so a test finds the
-/// path that went around that rule; a release build refuses under the rule's code
-/// rather than capture.
-fn no_picture() -> Failure {
+/// What a semantic binding answers where something it does not serve (`what`: its
+/// picture, or keys to the focus) is reached, and never has to: `before_dispatch`
+/// refuses by name, first, every request a semantic binding does not serve
+/// ([`visual_required`]). A debug build stops here, so a test finds the path that
+/// went around that rule; a release build says so in the helper's log and refuses
+/// under the rule's code rather than capture or send.
+pub fn unserved(what: &str) -> Failure {
     if cfg!(debug_assertions) {
-        panic!("a request reached a semantic binding's picture past before_dispatch");
+        panic!("a request reached {what} on a semantic binding past before_dispatch");
     }
+    eprintln!("compux: a request reached {what} on a semantic binding past before_dispatch");
     Failure::new(
         "visual_binding_required",
-        "the window is bound semantic, so there is no picture of it".to_string(),
+        format!("the window is bound semantic, so {what} is not served"),
     )
 }
 
