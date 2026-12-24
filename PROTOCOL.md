@@ -601,7 +601,9 @@ still comes from the action's own read-back.
 ```
 
 Read-only: no `mutation_seq`, no receipt, no `check`. Takes `observation_id` (needed by the `element_ref` kinds),
-`region`, `target_id`, `display` like `elements`.
+`region`, `target_id`, `display` like `elements`. One that names a `target_id` proves that binding before it waits
+and, met or not, notes the window as a listing of it does (`target_id`, `target_mode`, `children`, §10.2); what a met
+one lists is drawn in the window as it is once found.
 
 Met:
 
