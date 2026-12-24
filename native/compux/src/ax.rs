@@ -2490,6 +2490,9 @@ struct Recorded {
     lagging: Option<Lagging>,
     fail_next: Option<Refusal>,
     started_at: Option<u64>,
+    /// What the start time becomes once it has been read once more: a process
+    /// replaced between two readings.
+    started_at_after: Option<Option<u64>>,
     frontmost: Option<i32>,
     /// How many applications claim an active window, where a test says more than
     /// one does.
@@ -2583,6 +2586,13 @@ impl Recorder {
     /// start time).
     pub fn set_started_at(&self, started_at: Option<u64>) {
         self.state().started_at = started_at;
+    }
+
+    /// The next reading of the start time answers as before, and every one after
+    /// it answers `started_at`: the process quit or its pid was reused between two
+    /// readings, where a test cannot otherwise come between them.
+    pub fn replaced_after_next_read(&self, started_at: Option<u64>) {
+        self.state().started_at_after = Some(started_at);
     }
 
     /// What the platform answers now. `None` is a platform that will not say,
@@ -3121,11 +3131,15 @@ impl Ax for Recorder {
     }
 
     fn process_started_at(&self, pid: i32) -> Option<u64> {
-        if pid == self.pid {
-            self.state().started_at
-        } else {
-            None
+        if pid != self.pid {
+            return None;
         }
+        let mut state = self.state();
+        let answer = state.started_at;
+        if let Some(next) = state.started_at_after.take() {
+            state.started_at = next;
+        }
+        answer
     }
 
     fn frontmost_pid(&self) -> Option<i32> {

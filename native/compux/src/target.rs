@@ -1384,40 +1384,62 @@ mod tests {
         );
     }
 
-    // Protocol 13: a selection answers the identity of the process it bound, read
-    // from that process once the binding holds the window, never the listing's.
-    #[test]
-    fn a_selection_answers_the_identity_its_bound_process_proves() {
-        let gate = Gate::new(
-            "boot-test".to_string(),
-            Arc::new(crate::gate::SystemClock::new()),
-        );
+    /// Select window 20, of process 200, whose first frame is already delivered.
+    fn select_window_20(
+        gate: &Gate,
+        ax: Rc<dyn crate::ax::Ax>,
+        identities: &app_identity::Reader,
+    ) -> Result<Selected, Failure> {
         let windows: Arc<dyn Windows> =
             WindowRecorder::new(vec![window(20, 200, at(0.0, 0.0, 800.0, 600.0))]);
-        let ax: Rc<dyn crate::ax::Ax> = crate::ax::Recorder::new(200, Vec::new());
         let launcher: Arc<dyn indicator::Launcher> = crate::indicator::Scripted::new();
-        let signatures =
-            app_identity::Scripted::new(vec![(200, app_identity::signed("com.example.notes"))]);
-        let identities =
-            app_identity::Reader::within(signatures.clone(), std::time::Duration::from_secs(10));
         let stream = FrameRecorder::new();
         stream.deliver_sized(1_000, Health::Live, 1600, 1200, 1600 * 4);
 
-        let selected = select(
+        select(
             20,
             1,
             "t1".to_string(),
-            &gate,
+            gate,
             Selecting {
                 windows: &windows,
                 ax: &ax,
-                identities: &identities,
+                identities,
                 launcher: &launcher,
                 emitter: &crate::capture::Emitter::capturing(),
                 stream,
                 display_id: 7,
                 facts: facts(),
             },
+        )
+    }
+
+    fn system_gate() -> Gate {
+        Gate::new(
+            "boot-test".to_string(),
+            Arc::new(crate::gate::SystemClock::new()),
+        )
+    }
+
+    fn notes_signed_by(pid: i32) -> app_identity::Reader {
+        let signatures =
+            app_identity::Scripted::new(vec![(pid, app_identity::signed("com.example.notes"))]);
+        app_identity::Reader::within(signatures, std::time::Duration::from_secs(10))
+    }
+
+    // Protocol 13: a selection answers the identity of the process it bound, read
+    // from that process once the binding holds the window, never the listing's.
+    #[test]
+    fn a_selection_answers_the_identity_its_bound_process_proves() {
+        let signatures =
+            app_identity::Scripted::new(vec![(200, app_identity::signed("com.example.notes"))]);
+        let identities =
+            app_identity::Reader::within(signatures.clone(), std::time::Duration::from_secs(10));
+
+        let selected = select_window_20(
+            &system_gate(),
+            crate::ax::Recorder::new(200, Vec::new()),
+            &identities,
         )
         .unwrap_or_else(|refused| panic!("the window binds: {refused:?}"));
 
@@ -1429,16 +1451,18 @@ mod tests {
     }
 
     // The identity is read after the binding took the process's start time. A
-    // process that is not that one when it has been read (it quit, and another took
-    // its pid) had the other one's signature read: nothing is bound.
+    // process that is not that one once its identity has been read (it quit, or
+    // another took its pid) had another's signature read: nothing is bound.
     #[test]
     fn a_process_replaced_while_its_identity_was_read_binds_nothing() {
-        let window = window(20, 200, at(0.0, 0.0, 800.0, 600.0));
+        for replaced in [Some(9_999), None] {
+            let ax = crate::ax::Recorder::new(200, Vec::new());
+            ax.replaced_after_next_read(replaced);
 
-        assert!(same_process(4_242, Some(4_242), &window).is_ok());
-        for now in [Some(9_999), None] {
-            let refused = same_process(4_242, now, &window).expect_err("another process");
-            assert_eq!(refused.code, "target_unavailable", "{now:?}");
+            let Err(refused) = select_window_20(&system_gate(), ax, &notes_signed_by(200)) else {
+                panic!("{replaced:?}: the window was bound");
+            };
+            assert_eq!(refused.code, "target_unavailable", "{replaced:?}");
         }
     }
 
