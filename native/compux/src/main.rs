@@ -791,7 +791,7 @@ fn handle(
     let req = &request.body;
 
     match request.action.as_str() {
-        "hello" => hello(&worker.launcher, &worker.pixels),
+        "hello" => hello(&worker.launcher, &worker.pixels, worker.ax.as_ref()),
         "probe" => probe(&worker.endpoint, &worker.pixels),
         "idle_ms" => idle_ms(worker),
         "wait_for_idle" => wait_for_idle(req, gate),
@@ -1323,7 +1323,11 @@ fn observe_ack(action: &str, ok: bool, error: Option<String>) -> Value {
 /// is the model-facing verb set (probe/hello are operational, excluded), and it
 /// lists only what THIS build can do (F1): the engine builds the model's verbs
 /// from it, and a verb whose every use is a refusal is a turn wasted on it.
-fn hello(launcher: &Arc<dyn indicator::Launcher>, pixels: &Pixels) -> Result<Value, Failure> {
+fn hello(
+    launcher: &Arc<dyn indicator::Launcher>,
+    pixels: &Pixels,
+    ax: &dyn ax::Ax,
+) -> Result<Value, Failure> {
     Ok(json!({
         "ok": true,
         "protocol_version": PROTOCOL_VERSION,
@@ -1346,7 +1350,7 @@ fn hello(launcher: &Arc<dyn indicator::Launcher>, pixels: &Pixels) -> Result<Val
             // it, and finding that out by selecting a window and being refused
             // would be finding it out too late.
             "targets": targets_supported(pixels),
-            "target_modes": target_modes(pixels),
+            "target_modes": target_modes(pixels, ax),
             "capture_methods": capture_methods(pixels),
             "indicator": indicator_presence(launcher),
         },
@@ -1487,21 +1491,30 @@ fn targets_supported(_pixels: &Pixels) -> bool {
     cfg!(target_os = "macos")
 }
 
-/// Can this build bind a window semantic (protocol 13)? On macOS, which binds
-/// everywhere. Of the Linux sessions only X11 binds at all, and there the proof
+/// Why this session binds no window semantic (protocol 13), where it binds none:
+/// what the handshake's `target_modes` and every semantic selection and listing are
+/// decided by. Of the Linux sessions only X11 binds at all, and there the proof
 /// that a bound window is still the one bound — the watch on its destruction, its
 /// id given to another window, its process read again once watched — lives in the
 /// window's frame stream (PROTOCOL.md §1.2), and a binding with no stream could not
-/// tell its window from the next one with its id.
-fn semantic_targets() -> bool {
-    cfg!(target_os = "macos")
+/// tell its window from the next one with its id. macOS binds one through the
+/// window id its accessibility window names, which a macOS without the private
+/// function that reads it cannot.
+fn semantic_refusal(ax: &dyn ax::Ax) -> Option<Failure> {
+    if !cfg!(target_os = "macos") {
+        return Some(semantic_on_x11());
+    }
+    if !ax.reads_window_ids() {
+        return Some(semantic_without_window_ids());
+    }
+    None
 }
 
 /// The binding modes `select_target` takes on this session, and none where no
 /// window can be bound.
-fn target_modes(pixels: &Pixels) -> Vec<&'static str> {
+fn target_modes(pixels: &Pixels, ax: &dyn ax::Ax) -> Vec<&'static str> {
     [
-        (semantic_targets(), wire::Mode::Semantic),
+        (semantic_refusal(ax).is_none(), wire::Mode::Semantic),
         (targets_supported(pixels), wire::Mode::Visual),
     ]
     .into_iter()
@@ -2326,7 +2339,7 @@ fn select_target(
 
     // A session that cannot bind the window says so by name, before anything is
     // read.
-    if let Some(refusal) = unbindable(mode, &worker.pixels) {
+    if let Some(refusal) = unbindable(mode, &worker.pixels, worker.ax.as_ref()) {
         return Err(refusal);
     }
 
@@ -2337,10 +2350,10 @@ fn select_target(
 }
 
 /// Why no window can be bound in `mode` on this session, where none can: no window
-/// at all first, as every selection is told, then X11's rule that a window is
-/// bound visual only. A semantic listing asks the same question, so it answers as
-/// a semantic selection does.
-fn unbindable(mode: wire::Mode, pixels: &Pixels) -> Option<Failure> {
+/// at all first, as every selection is told, then why none is bound semantic
+/// ([`semantic_refusal`]). A semantic listing asks the same question, so it answers
+/// as a semantic selection does.
+fn unbindable(mode: wire::Mode, pixels: &Pixels, ax: &dyn ax::Ax) -> Option<Failure> {
     if !targets_supported(pixels) {
         return Some(Failure::new(
             "target_binding_unavailable",
@@ -2351,8 +2364,8 @@ fn unbindable(mode: wire::Mode, pixels: &Pixels) -> Option<Failure> {
         ));
     }
     match mode {
-        wire::Mode::Semantic if !semantic_targets() => Some(semantic_unavailable()),
-        wire::Mode::Semantic | wire::Mode::Visual => None,
+        wire::Mode::Semantic => semantic_refusal(ax),
+        wire::Mode::Visual => None,
     }
 }
 
@@ -2408,12 +2421,25 @@ fn selecting<'a>(worker: &'a Worker, emitter: &'a capture::Emitter) -> target::S
 
 /// The refusal of a semantic binding, or a listing for one, on X11: the one
 /// session that binds a window, but only visual.
-fn semantic_unavailable() -> Failure {
+fn semantic_on_x11() -> Failure {
     Failure::new(
         "semantic_binding_unavailable",
         "no window is bound semantic on X11: what proves a bound window is still the one bound \
          lives in its frame stream, and a semantic binding has none; select it with mode visual, \
          or work by control at the application in front"
+            .to_string(),
+    )
+}
+
+/// The refusal of a semantic binding, or a listing for one, on a macOS that no
+/// longer has `_AXUIElementGetWindow`: a visual binding is still made.
+fn semantic_without_window_ids() -> Failure {
+    Failure::new(
+        "semantic_binding_unavailable",
+        "no window is bound semantic on this macOS: it no longer has the private function \
+         (_AXUIElementGetWindow) that names which window an accessibility window is, and a \
+         semantic binding is made through that alone; select it with mode visual, or work by \
+         control at the application in front"
             .to_string(),
     )
 }
@@ -5517,7 +5543,7 @@ fn windows(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<
 /// `region` and the reply has no observation: nothing in it is a place on the
 /// screen, so no display is read and nothing is captured to measure one.
 fn semantic_windows(req: &Value, gate: &Gate, worker: &Worker) -> Result<Value, Failure> {
-    if let Some(refusal) = unbindable(wire::Mode::Semantic, &worker.pixels) {
+    if let Some(refusal) = unbindable(wire::Mode::Semantic, &worker.pixels, worker.ax.as_ref()) {
         return Err(refusal);
     }
     names_no_display(req)?;
@@ -6519,6 +6545,12 @@ mod tests {
         indicator::Scripted::new()
     }
 
+    /// An accessibility platform with no application, which reads window ids as a
+    /// macOS that has the function does: what a handshake test asks about.
+    fn test_ax() -> Rc<dyn ax::Ax> {
+        ax::Recorder::new(1, Vec::new())
+    }
+
     /// A gate with nothing in flight, for a test that drives one function directly.
     fn idle_gate() -> Gate {
         Gate::new("boot-test".to_string(), Arc::new(SystemClock::new()))
@@ -7202,7 +7234,7 @@ mod tests {
 
     #[test]
     fn hello_reports_the_protocol_version_and_verbs() {
-        let v = hello(&test_launcher(), &test_pixels()).unwrap();
+        let v = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap();
         assert_eq!(v["ok"], json!(true));
         assert_eq!(v["protocol_version"], json!(PROTOCOL_VERSION));
         assert!(v["compux_version"].is_string());
@@ -7249,7 +7281,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn on_linux_the_handshake_offers_the_controls_and_their_verbs_and_no_inspect() {
-        let v = hello(&test_launcher(), &test_pixels()).unwrap();
+        let v = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap();
 
         assert_eq!(
             advertised(&v),
@@ -7420,7 +7452,7 @@ mod tests {
             ..Endpoint::default()
         };
 
-        let v = hello(&test_launcher(), &refused()).unwrap();
+        let v = hello(&test_launcher(), &refused(), &*test_ax()).unwrap();
         let probed = probe_with(&adopted, &refused(), PlatformFacts::default).unwrap();
 
         let actions = advertised(&v);
@@ -7550,7 +7582,7 @@ mod tests {
         );
         let pixels = Pixels::on_portal(portal);
 
-        let v = hello(&test_launcher(), &pixels).unwrap();
+        let v = hello(&test_launcher(), &pixels, &*test_ax()).unwrap();
 
         let actions = advertised(&v);
         for served in [
@@ -7588,7 +7620,7 @@ mod tests {
             ..linux::display::Env::default()
         };
         let x11 = Pixels::X11(Box::new(linux::x11::Desktop::new(env.clone())), env);
-        let v = hello(&test_launcher(), &x11).unwrap();
+        let v = hello(&test_launcher(), &x11, &*test_ax()).unwrap();
         let actions = advertised(&v);
         assert!(actions.contains(&"select_target"), "{v}");
         assert!(actions.contains(&"release_target"), "{v}");
@@ -7605,7 +7637,7 @@ mod tests {
             None,
             linux::portal::Budgets::PORTAL,
         ));
-        let v = hello(&test_launcher(), &portal).unwrap();
+        let v = hello(&test_launcher(), &portal, &*test_ax()).unwrap();
         let actions = advertised(&v);
         assert!(!actions.contains(&"select_target"), "{v}");
         assert!(!actions.contains(&"release_target"), "{v}");
@@ -7660,7 +7692,7 @@ mod tests {
                     )),
                     Decision::Refused(why) => Pixels::Refused(why),
                 };
-                let v = hello(&test_launcher(), &pixels).unwrap();
+                let v = hello(&test_launcher(), &pixels, &*test_ax()).unwrap();
                 let actions = advertised(&v);
                 assert!(!actions.contains(&"select_target"), "{reading:?}: {v}");
                 assert!(!actions.contains(&"release_target"), "{reading:?}: {v}");
@@ -7743,7 +7775,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn on_macos_the_handshake_offers_every_verb_and_both_input_methods() {
-        let v = hello(&test_launcher(), &test_pixels()).unwrap();
+        let v = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap();
 
         assert_eq!(
             advertised(&v),
@@ -7889,7 +7921,7 @@ mod tests {
     // model verbs — same posture as `probe`. Lock that so they aren't offered to a model.
     #[test]
     fn idle_verbs_are_not_advertised_model_actions() {
-        let actions = hello(&test_launcher(), &test_pixels()).unwrap()["actions"]
+        let actions = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap()["actions"]
             .as_array()
             .unwrap()
             .clone();
@@ -7901,7 +7933,7 @@ mod tests {
     // no model tool call must reach observe_start/observe_stop (MILESTONE_32 §8.4a).
     #[test]
     fn observe_verbs_are_not_advertised_model_actions() {
-        let actions = hello(&test_launcher(), &test_pixels()).unwrap()["actions"]
+        let actions = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap()["actions"]
             .as_array()
             .unwrap()
             .clone();
@@ -12614,6 +12646,7 @@ mod tests {
                 ],
             );
             app.windows_are(&[0]);
+            app.window_ids_are(&[(0, 20)]);
             let dialog = window_server::Bounds {
                 x: 200.0,
                 y: 150.0,
@@ -13449,11 +13482,113 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn on_macos_the_handshake_offers_both_binding_modes() {
-        let v = hello(&test_launcher(), &test_pixels()).unwrap();
+        let v = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap();
         assert_eq!(
             v["capabilities"]["target_modes"],
             json!(["semantic", "visual"])
         );
+    }
+
+    // A macOS that no longer has the private function a semantic binding is made
+    // through offers the mode no more, and refuses a semantic selection and
+    // listing by name, before the window server is asked. Visual is still offered.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn without_the_window_id_function_no_window_is_bound_or_listed_semantic() {
+        let gate = boot_gate();
+        let app = ax::Recorder::new(SEMANTIC_PID, Vec::new());
+        app.reads_no_window_ids();
+        let mut worker = worker_with(&gate, app);
+        let windows = window_server::Recorder::new(vec![window_server::window(
+            20,
+            SEMANTIC_PID,
+            window_server::Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+        )]);
+        worker.windows = windows.clone();
+        let emitter = capture::Emitter::new();
+
+        let hello = handle(
+            &request_for(&json!({"action": "hello"})),
+            &gate,
+            &emitter,
+            &mut worker,
+        )
+        .expect("the handshake answers");
+        assert_eq!(hello["capabilities"]["target_modes"], json!(["visual"]));
+
+        for body in [
+            json!({"action": "select_target", "window_id": 20, "mode": "semantic"}),
+            json!({"action": "windows", "mode": "semantic"}),
+        ] {
+            let refused = handle(&request_for(&body), &gate, &emitter, &mut worker)
+                .expect_err("nothing is bound semantic without the function");
+            assert_eq!(refused.code, "semantic_binding_unavailable", "{body}");
+            let detail = refused.detail.unwrap_or_default();
+            assert!(detail.contains("_AXUIElementGetWindow"), "{detail}");
+            assert!(detail.contains("mode visual"), "{detail}");
+        }
+        assert_eq!(windows.calls(), 0);
+        assert!(worker.target.is_none());
+    }
+
+    // Two windows of one application at one frame and with no title, as a person
+    // without Screen Recording lists them: the selection binds the one whose
+    // accessibility window names its id, and the listing is that window's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_selection_of_one_of_two_untitled_windows_at_one_frame_lists_its_own() {
+        let mut session = Semantic::new();
+        let frame = ax::Frame {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        };
+        let untitled = |children| ax::Scripted {
+            frame: Some(frame),
+            children,
+            ..ax::Scripted::of("AXWindow")
+        };
+        let app = ax::Recorder::new(
+            SEMANTIC_PID,
+            vec![
+                untitled(vec![2]),
+                untitled(vec![3]),
+                ax::Scripted::button("Delete", frame_at(100.0, 200.0)),
+                ax::Scripted::button("Save", frame_at(100.0, 200.0)),
+            ],
+        );
+        app.windows_are(&[0, 1]);
+        app.window_ids_are(&[(0, 21), (1, 20)]);
+        session.worker.ax = app.clone();
+        session.app = app;
+        let bounds = window_server::Bounds {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        };
+        let untitled = |id| window_server::WindowFacts {
+            title: String::new(),
+            ..window_server::window(id, SEMANTIC_PID, bounds)
+        };
+        session.worker.windows = window_server::Recorder::new(vec![untitled(21), untitled(20)]);
+
+        session.listing();
+
+        let listing = session.replies.last().expect("the listing");
+        let labels: Vec<&Value> = listing["elements"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .map(|element| &element["label"])
+            .collect();
+        assert_eq!(labels, vec![&json!("Save")], "{listing}");
     }
 
     // A Stop while a semantic listing waits for its identities ends it as it ends

@@ -534,6 +534,22 @@ pub trait Ax {
         Err(Unread::Refused)
     }
 
+    /// The window server's id for one of the application's windows: the
+    /// `CGWindowID` macOS's private `_AXUIElementGetWindow` names, which is what
+    /// ties an accessibility window to the window a caller binds, exactly.
+    /// `Refused` where the platform names none (AT-SPI names no X11 window) or this
+    /// macOS no longer has the function ([`Ax::reads_window_ids`]).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    fn window_id(&self, _handle: Handle) -> Result<u32, Unread> {
+        Err(Unread::Refused)
+    }
+
+    /// Whether [`Ax::window_id`] can answer here at all: decided once, when the
+    /// reader was made, and false where the platform has no such read.
+    fn reads_window_ids(&self) -> bool {
+        false
+    }
+
     /// Whether two handles name one element. Nothing is sent: what each holds is
     /// compared.
     fn same(&self, one: Handle, other: Handle) -> bool;
@@ -768,6 +784,18 @@ pub fn child_count_answer(code: i32, count: isize) -> Result<usize, Unread> {
     }
 }
 
+/// What `_AXUIElementGetWindow` answered for one accessibility window: the window
+/// server's id for it, or why there is none. An id of 0 (`kCGNullWindowID`) names
+/// no window, whatever the code said.
+#[cfg(any(target_os = "macos", test))]
+pub fn window_id_answer(code: i32, id: u32) -> Result<u32, Unread> {
+    match (code, id) {
+        (0, 0) => Err(Unread::Refused),
+        (0, id) => Ok(id),
+        (other, _id) => Err(unread(other)),
+    }
+}
+
 // --- accessibility activation: the decision, apart from the FFI ----------------
 
 /// AXError `kAXErrorNotImplemented` — what a process that does not implement the
@@ -942,6 +970,26 @@ mod mac {
         fn AXValueGetTypeID() -> usize;
     }
 
+    /// `_AXUIElementGetWindow`: the window server's id for an accessibility window.
+    /// AXError; 0 == success, and only then is `window` read.
+    type GetWindow = unsafe extern "C" fn(element: AXUIElementRef, window: *mut u32) -> i32;
+
+    /// The private function, looked up at run time rather than linked, so a macOS
+    /// that removes it still launches this helper, which then ties no accessibility
+    /// window to a window-server window ([`Ax::reads_window_ids`]). ApplicationServices
+    /// is linked above, so the lookup searches an image already loaded.
+    fn get_window() -> Option<GetWindow> {
+        let name = c"_AXUIElementGetWindow";
+        // SAFETY: a NUL-terminated name, searched in every loaded image.
+        let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        if symbol.is_null() {
+            return None;
+        }
+        // SAFETY: the symbol ApplicationServices exports under this name is the
+        // function of this signature.
+        Some(unsafe { std::mem::transmute::<*mut c_void, GetWindow>(symbol) })
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFArrayGetCount(array: CFTypeRef) -> isize;
@@ -1049,6 +1097,9 @@ mod mac {
         /// [`STATES`] and [`STATES_ON`], built once for the same reason.
         states: CFArray<CFString>,
         states_on: CFArray<CFString>,
+        /// [`get_window`], found once when the reader is made; `None` on a macOS
+        /// that no longer has it.
+        get_window: Option<GetWindow>,
     }
 
     /// An attribute list as the array a batched read sends.
@@ -1065,6 +1116,7 @@ mod mac {
                 shape: names(&SHAPE),
                 states: names(&STATES),
                 states_on: names(&STATES_ON),
+                get_window: get_window(),
             }
         }
 
@@ -1530,6 +1582,24 @@ mod mac {
                 let its_window = copy_attr(&element, WINDOW)?;
                 Ok(CFEqual(its_window.as_CFTypeRef(), window.as_CFTypeRef()) != 0)
             }
+        }
+
+        /// One message to the application, bounded like any read: an application
+        /// that does not answer is a window whose id is unread, never a wait.
+        fn window_id(&self, handle: Handle) -> Result<u32, Unread> {
+            let get_window = self.get_window.ok_or(Unread::Refused)?;
+            let element = self.element(handle).ok_or(Unread::Gone)?;
+            let mut id: u32 = 0;
+            unsafe {
+                prepare(&element, READ_TIMEOUT_MS);
+                self.sent();
+                let err = get_window(element.as_CFTypeRef(), &mut id);
+                super::window_id_answer(err, id)
+            }
+        }
+
+        fn reads_window_ids(&self) -> bool {
+            self.get_window.is_some()
         }
 
         fn same(&self, one: Handle, other: Handle) -> bool {
@@ -2130,6 +2200,15 @@ mod mac {
             assert_eq!(SHAPE[AT_SIZE], SIZE);
         }
 
+        // The private function a semantic binding is made through is found on the
+        // macOS this is built and tested on. A macOS that removes it fails here
+        // first, where the helper itself would only stop offering semantic.
+        #[test]
+        fn the_window_id_function_is_found_at_run_time() {
+            assert!(get_window().is_some());
+            assert!(Real::new().reads_window_ids());
+        }
+
         // The process's own start time must read, and read the same twice: it is
         // what stops a reference following a pid into a different application.
         #[test]
@@ -2508,6 +2587,12 @@ struct Recorded {
     /// Indices into `elements` that answer as the application's WINDOWS, for a test
     /// that binds a target to one of them.
     windows: Vec<usize>,
+    /// What each node answers for its window-server id ([`Ax::window_id`]); a node
+    /// with none scripted names none.
+    window_ids: std::collections::HashMap<usize, Result<u32, Unread>>,
+    /// The platform has no window-id read at all: a macOS without
+    /// `_AXUIElementGetWindow`.
+    no_window_ids: bool,
     /// Every page of children asked for, as `(start, count)`.
     pages: Vec<(usize, usize)>,
     /// How many uncounted copies of a child list were asked for.
@@ -2744,6 +2829,26 @@ impl Recorder {
     /// Which of the scripted elements answer as this application's windows.
     pub fn windows_are(&self, indices: &[usize]) {
         self.state().windows = indices.to_vec();
+    }
+
+    /// The window-server id each of these nodes names, as `(index, id)`.
+    pub fn window_ids_are(&self, ids: &[(usize, u32)]) {
+        let mut state = self.state();
+        for &(index, id) in ids {
+            state.window_ids.insert(index, Ok(id));
+        }
+    }
+
+    /// The read of this node's window-server id answers `why` instead.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn fails_window_id_for(&self, index: usize, why: Unread) {
+        self.state().window_ids.insert(index, Err(why));
+    }
+
+    /// This platform reads no window ids: a macOS that no longer has the function.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn reads_no_window_ids(&self) {
+        self.state().no_window_ids = true;
     }
 
     /// Every page of children asked for, as `(start, count)`.
@@ -3276,6 +3381,25 @@ impl Ax for Recorder {
         Ok(named == window)
     }
 
+    /// As the macOS reader: nothing is sent where the function is missing.
+    fn window_id(&self, handle: Handle) -> Result<u32, Unread> {
+        let mut state = self.state();
+        if state.no_window_ids {
+            return Err(Unread::Refused);
+        }
+        state.messages += 1;
+        let index = Recorder::node(&state, handle).ok_or(Unread::Gone)?;
+        state
+            .window_ids
+            .get(&index)
+            .copied()
+            .unwrap_or(Err(Unread::Refused))
+    }
+
+    fn reads_window_ids(&self) -> bool {
+        !self.state().no_window_ids
+    }
+
     fn same(&self, one: Handle, other: Handle) -> bool {
         let state = self.state();
         let held = state.held.get(&one.0);
@@ -3388,6 +3512,32 @@ mod tests {
         assert_eq!(child_count_answer(-25202, 0), Err(Unread::Gone));
         assert_eq!(child_count_answer(-25200, 0), Err(Unread::Refused));
         assert_eq!(child_count_answer(NOT_IMPLEMENTED, 0), Err(Unread::Refused));
+    }
+
+    // A window id is an answer only with success and a window in it: a timeout is
+    // a slow application, an invalid element is gone, and every other code, or a
+    // success that names no window, is a refusal of that one question.
+    #[test]
+    fn a_window_id_is_read_only_from_success_with_a_window_in_it() {
+        assert_eq!(window_id_answer(0, 4_242), Ok(4_242));
+        assert_eq!(window_id_answer(0, 0), Err(Unread::Refused), "no window");
+        assert_eq!(window_id_answer(-25204, 4_242), Err(Unread::NoAnswer));
+        assert_eq!(window_id_answer(-25202, 0), Err(Unread::Gone));
+        assert_eq!(window_id_answer(-25200, 0), Err(Unread::Refused));
+        assert_eq!(
+            window_id_answer(-25201, 0),
+            Err(Unread::Refused),
+            "illegal argument"
+        );
+        assert_eq!(
+            window_id_answer(-25211, 0),
+            Err(Unread::Refused),
+            "the API disabled"
+        );
+        assert_eq!(
+            window_id_answer(ATTRIBUTE_UNSUPPORTED, 0),
+            Err(Unread::Refused)
+        );
     }
 
     // One naming rule for every reader of a control: title, else description,

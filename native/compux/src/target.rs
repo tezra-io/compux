@@ -45,18 +45,12 @@ use crate::window_server::{self, Bounds, WindowFacts, Windows};
 use crate::wire::{self, Failure};
 use crate::Frames;
 
-/// How closely one of the application's accessibility windows must match the window
-/// the caller named before it is bound to it. Two points on macOS, because a
-/// window's accessibility frame and its window-server bounds are the same rectangle
-/// read through two APIs that round differently — and because a second window two
-/// points from the first is not a thing a desktop has.
-#[cfg(not(target_os = "linux"))]
-const AX_MATCH_TOLERANCE: f64 = 2.0;
-
-/// On X11 both are whole root pixels, read off the same server, so the match is
-/// exact: at the window's bounds with the window manager's frame, or at its own
-/// area without it, whichever the toolkit reports.
-#[cfg(target_os = "linux")]
+/// How closely an accessibility frame must match a window-server window for the two
+/// to be tied by their frames, which only X11 does: AT-SPI names no X11 window, and
+/// both are whole root pixels read off the same server, so the match is exact — at
+/// the window's bounds with the window manager's frame, or at its own area without
+/// it, whichever the toolkit reports. macOS ties the two by the window id the
+/// accessibility window names, and compares no frame.
 const AX_MATCH_TOLERANCE: f64 = 0.0;
 
 /// How far a window may move before the image a caller acted in is stale. Half a
@@ -81,8 +75,8 @@ const SLOT_POLL_MS: u64 = 10;
 ///
 /// Three answers rather than a boolean, because the caller does something different
 /// with each: `bound` offers `press` and `set_value` and an element walk rooted at
-/// the window; `ambiguous` says the application has more than one window that looks
-/// like this one, so naming a control inside it would be a guess; `unavailable`
+/// the window; `ambiguous` says more than one of the application's windows matches
+/// this one, so naming a control inside it would be a guess; `unavailable`
 /// says the tree could not be read at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AxBinding {
@@ -844,12 +838,11 @@ fn first_frame(frames: &Rc<TargetFrames>, gate: &Gate) -> Result<WindowFrame, Fa
 }
 
 /// The application's accessibility window that IS this window, when exactly one of
-/// them is.
+/// them is ([`matches_window`]).
 ///
-/// Title and frame together, and only an exact count of one. Two windows of one
-/// application with the same title and the same frame is `ambiguous`, and an
-/// ambiguous binding offers no `ax`: pressing a control by name in the wrong one of
-/// two identical windows is the kind of wrong that looks right.
+/// Only an exact count of one. Two that both match is `ambiguous`, and an ambiguous
+/// binding offers no `ax`: pressing a control by name in the wrong one of two
+/// windows that both claim to be this one is the kind of wrong that looks right.
 fn bind_accessibility(
     ax: &Rc<dyn crate::ax::Ax>,
     window: &WindowFacts,
@@ -893,6 +886,24 @@ fn accessible(
     }
 }
 
+/// Whether one of the application's accessibility windows is this window: on
+/// macOS, exactly when the window-server id it names (`_AXUIElementGetWindow`) is
+/// this window's. Two windows of one application at one frame and with no title
+/// are told apart by that alone, and no title is read, so a binding needs no
+/// Screen Recording. A window whose id is unread, for whatever reason, is not the
+/// one; a macOS without the function reads none, and binds no accessibility window.
+#[cfg(not(target_os = "linux"))]
+fn matches_window(
+    ax: &Rc<dyn crate::ax::Ax>,
+    handle: crate::ax::Handle,
+    window: &WindowFacts,
+) -> bool {
+    ax.window_id(handle) == Ok(window.id)
+}
+
+/// On X11 by its title and its frame, exactly ([`AX_MATCH_TOLERANCE`]): AT-SPI
+/// names no X11 window, so nothing else ties the two.
+#[cfg(target_os = "linux")]
 fn matches_window(
     ax: &Rc<dyn crate::ax::Ax>,
     handle: crate::ax::Handle,
@@ -926,10 +937,11 @@ fn placed(frame: crate::ax::Frame, window: &WindowFacts) -> bool {
 
 /// Whether a surface in a top-level accessibility window of its own, at `frame`,
 /// is the bound window's: exactly one of the application's windows (`family`) is
-/// placed there, as a bound window is matched, and it is one of the `owned`. The
+/// placed there, as X11 matches a bound window, and it is one of the `owned`. The
 /// title is not compared: toolkits name a dialog's or a menu's window differently
 /// on the two sides. Two windows at one rectangle could be either, and neither is
-/// claimed.
+/// claimed. Only X11 lists a family (`Windows::family`): no macOS window says it
+/// belongs to another, so nothing is tied this way there.
 pub fn tied(frame: crate::ax::Frame, family: &[WindowFacts], owned: &[u32]) -> bool {
     let mut there = family.iter().filter(|window| placed(frame, window));
     match (there.next(), there.next()) {
@@ -2006,9 +2018,10 @@ mod tests {
         }
     }
 
-    // Exactly one of the application's windows matching, by title AND frame, is
-    // what earns an accessibility binding — and the reference is retained, so the
-    // walk that follows has a root that outlives the reply that made it.
+    // Exactly one of the application's windows matching — by the window-server id
+    // it names on macOS, by its title and frame on X11 — is what earns an
+    // accessibility binding, and the reference is retained, so the walk that
+    // follows has a root that outlives the reply that made it.
     #[test]
     fn one_matching_accessibility_window_is_bound_and_offers_ax() {
         let bounds = at(0.0, 0.0, 800.0, 600.0);
@@ -2016,6 +2029,7 @@ mod tests {
             ("Window 20", ax_frame(bounds)),
             ("Other", ax_frame(at(900.0, 0.0, 400.0, 300.0))),
         ]);
+        recorder.window_ids_are(&[(0, 20), (1, 30)]);
         let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
 
         let (binding, bound) = bind_accessibility(&ax, &window(20, 200, bounds));
@@ -2032,8 +2046,9 @@ mod tests {
         assert_eq!(recorder.counts().2, 0, "and it goes back with the target");
     }
 
-    // Two windows of one application that look identical: naming a control inside
-    // "the" window would be a guess, so no `ax` is offered at all.
+    // Two of the application's windows that both match — one id named twice on
+    // macOS, one title and frame on X11: naming a control inside "the" window
+    // would be a guess, so no `ax` is offered at all.
     #[test]
     fn two_identical_windows_are_ambiguous_and_offer_no_ax() {
         let bounds = at(0.0, 0.0, 800.0, 600.0);
@@ -2041,6 +2056,7 @@ mod tests {
             ("Window 20", ax_frame(bounds)),
             ("Window 20", ax_frame(bounds)),
         ]);
+        recorder.window_ids_are(&[(0, 20), (1, 20)]);
         let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
 
         let (binding, bound) = bind_accessibility(&ax, &window(20, 200, bounds));
@@ -2051,8 +2067,8 @@ mod tests {
         assert_eq!(recorder.counts().2, 0, "nothing ambiguous is held on to");
     }
 
-    // A frame more than the tolerance away is a different window, however it is
-    // titled.
+    // On X11 a frame anywhere else is a different window, however it is titled.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_window_that_matches_by_title_alone_is_not_bound() {
         let bounds = at(0.0, 0.0, 800.0, 600.0);
@@ -2065,17 +2081,85 @@ mod tests {
         assert!(bound.is_none());
     }
 
-    // Two points of disagreement is two readings of one rectangle, and IS bound.
+    // Two windows of one application at one frame, neither titled — what a person
+    // without Screen Recording sees of two Finder windows moved to one place — are
+    // told apart by the window-server id each names, and the right one is bound.
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn a_frame_two_points_off_is_one_rectangle_read_twice() {
+    fn two_untitled_windows_at_one_frame_bind_the_one_that_names_the_windows_id() {
         let bounds = at(0.0, 0.0, 800.0, 600.0);
-        let near = scripted_app(&[("Window 20", ax_frame(at(1.5, 0.0, 800.0, 600.0)))]);
-        let near_ax: Rc<dyn crate::ax::Ax> = near.clone();
+        let untitled = || crate::ax::Scripted {
+            frame: Some(ax_frame(bounds)),
+            ..crate::ax::Scripted::of("AXWindow")
+        };
+        let recorder = crate::ax::Recorder::new(200, vec![untitled(), untitled()]);
+        recorder.windows_are(&[0, 1]);
+        recorder.window_ids_are(&[(0, 21), (1, 20)]);
+        let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
+        let listed = WindowFacts {
+            title: String::new(),
+            ..window(20, 200, bounds)
+        };
+
+        let (binding, bound) = bind_accessibility(&ax, &listed);
+
+        assert_eq!(binding, AxBinding::Bound);
+        let bound = bound.expect("one window is bound");
         assert_eq!(
-            bind_accessibility(&near_ax, &window(20, 200, bounds)).0,
-            AxBinding::Bound
+            ax.window_id(bound.handle()),
+            Ok(20),
+            "the second, not the first"
         );
+        assert_eq!(recorder.counts().2, 1, "only the bound one is still held");
+    }
+
+    // On macOS a title and a frame tie nothing: a window that has both and names
+    // another window's id is not bound, and neither is one whose id is unread, for
+    // whatever reason it is.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_title_and_a_frame_bind_nothing_without_the_windows_id() {
+        let bounds = at(0.0, 0.0, 800.0, 600.0);
+        let another = scripted_app(&[("Window 20", ax_frame(bounds))]);
+        another.window_ids_are(&[(0, 21)]);
+        let another_ax: Rc<dyn crate::ax::Ax> = another.clone();
+        assert_eq!(
+            bind_accessibility(&another_ax, &window(20, 200, bounds)).0,
+            AxBinding::Unavailable,
+            "another window's id"
+        );
+
+        for why in [
+            crate::ax::Unread::NoAnswer,
+            crate::ax::Unread::Gone,
+            crate::ax::Unread::Refused,
+        ] {
+            let unread = scripted_app(&[("Window 20", ax_frame(bounds))]);
+            unread.fails_window_id_for(0, why);
+            let unread_ax: Rc<dyn crate::ax::Ax> = unread.clone();
+            let (binding, bound) = bind_accessibility(&unread_ax, &window(20, 200, bounds));
+            assert_eq!(binding, AxBinding::Unavailable, "{why:?}");
+            assert!(bound.is_none());
+            assert_eq!(unread.counts().2, 0, "{why:?}: nothing held");
+        }
+    }
+
+    // A macOS without the private function binds no accessibility window at all,
+    // and asks nothing of the application's windows for an id.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn without_the_window_id_function_no_accessibility_window_is_bound() {
+        let bounds = at(0.0, 0.0, 800.0, 600.0);
+        let recorder = scripted_app(&[("Window 20", ax_frame(bounds))]);
+        recorder.window_ids_are(&[(0, 20)]);
+        recorder.reads_no_window_ids();
+        let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
+
+        let (binding, bound) = bind_accessibility(&ax, &window(20, 200, bounds));
+
+        assert_eq!(binding, AxBinding::Unavailable);
+        assert!(bound.is_none());
+        assert_eq!(methods(wire::Mode::Visual, binding), vec!["foreground_hid"]);
     }
 
     // On X11 a toolkit reports its window's frame at one of two rectangles: with
@@ -2226,7 +2310,9 @@ mod tests {
     fn semantic_desktop() -> (Arc<WindowRecorder>, Rc<crate::ax::Recorder>) {
         let bounds = at(0.0, 0.0, 800.0, 600.0);
         let listed = WindowRecorder::new(vec![window(20, 200, bounds)]);
-        (listed, scripted_app(&[("Window 20", ax_frame(bounds))]))
+        let app = scripted_app(&[("Window 20", ax_frame(bounds))]);
+        app.window_ids_are(&[(0, 20)]);
+        (listed, app)
     }
 
     // Protocol 13: a semantic binding proves the window as a visual one does, its
@@ -2291,45 +2377,40 @@ mod tests {
         );
     }
 
-    // Two windows of one application with the same title: the one at the bound
-    // window's frame is the one bound, and the other going away changes nothing. Two
-    // that cannot be told apart, or none at the frame, bind nothing, and no badge
-    // goes up for a binding that was never made.
+    // Two windows of one application at one frame and with no title, as a person
+    // without Screen Recording lists them: the one that names the bound window's
+    // id is the one bound, and the other going away changes nothing. Two that name
+    // it, or none, bind nothing, and no badge goes up for a binding never made.
+    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn a_semantic_selection_binds_the_one_accessibility_window_at_its_frame_or_nothing() {
+    fn a_semantic_selection_binds_the_one_accessibility_window_that_names_its_id_or_nothing() {
         let here = at(0.0, 0.0, 800.0, 600.0);
-        let there = at(820.0, 0.0, 800.0, 600.0);
-        let listed = WindowRecorder::new(vec![
-            window(20, 200, here),
-            WindowFacts {
-                title: "Window 20".to_string(),
-                ..window(21, 200, there)
-            },
-        ]);
+        let untitled = |id| WindowFacts {
+            title: String::new(),
+            ..window(id, 200, here)
+        };
+        let listed = WindowRecorder::new(vec![untitled(20), untitled(21)]);
         let windows: Arc<dyn Windows> = listed;
-        let twins = scripted_app(&[
-            ("Window 20", ax_frame(there)),
-            ("Window 20", ax_frame(here)),
-        ]);
+        let twins = scripted_app(&[("", ax_frame(here)), ("", ax_frame(here))]);
+        twins.window_ids_are(&[(0, 21), (1, 20)]);
         let ax: Rc<dyn crate::ax::Ax> = twins.clone();
         let launcher = crate::indicator::Scripted::new();
 
         let target = select_semantic_in(20, &windows, &ax, &launcher)
-            .unwrap_or_else(|refused| panic!("the one at its frame binds: {refused:?}"));
+            .unwrap_or_else(|refused| panic!("the one naming its id binds: {refused:?}"));
         twins.vanish(0);
         assert!(live(Some(&target), "t1", &windows, &ax).is_ok());
         twins.vanish(1);
         let closed = live(Some(&target), "t1", &windows, &ax).expect_err("its own one closed");
         assert_eq!(closed.code, "target_unavailable");
 
-        for (labels, binding) in [
-            (
-                vec![("Window 20", ax_frame(here)), ("Window 20", ax_frame(here))],
-                "ambiguous",
-            ),
-            (vec![("Window 20", ax_frame(there))], "unavailable"),
+        for (ids, binding) in [
+            (vec![(0, 20), (1, 20)], "ambiguous"),
+            (vec![(0, 21), (1, 22)], "unavailable"),
         ] {
-            let app: Rc<dyn crate::ax::Ax> = scripted_app(&labels);
+            let app = scripted_app(&[("", ax_frame(here)), ("", ax_frame(here))]);
+            app.window_ids_are(&ids);
+            let app: Rc<dyn crate::ax::Ax> = app;
             let launcher = crate::indicator::Scripted::new();
             let refused = select_semantic_in(20, &windows, &app, &launcher)
                 .err()
