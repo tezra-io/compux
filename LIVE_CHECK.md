@@ -3525,10 +3525,13 @@ the bench running by itself; the times are estimates from the bench's own pacing
    branches from, which is the release candidate (`m119/semantic` as it would ship);
    the candidate at the tip of `m119/observer`; and the badge,
    `scripts/build_indicator.sh`, which writes `/tmp/compux-indicator` beside both.
-2. **Grant and set up** (about 10 minutes, step 0): Accessibility on the terminal you
-   run from, Screen Recording off for it; TextEdit with one empty untitled document,
-   Safari and Chrome with one window and one tab each; the fixture page, the menu tool
-   and the bench.
+2. **Grant and set up** (about 10 minutes, step 0): the terminal you run from needs the
+   accessibility grant, from Accessibility if it was granted before macOS 27.3, or else
+   from System & App Protection Override (TextEdit, Safari and Google Chrome at At Any
+   Time, or Bypass System Protections for the sitting), as the slice-2 section says;
+   write down which. Screen Recording off for it; TextEdit with one empty untitled
+   document, Safari and Chrome with one window and one tab each; the fixture page, the
+   menu tool and the bench.
 3. **Practice round** (about 15 minutes, step 1): the handshake, every step twice, and
    the schedule gate. Go on only once the gate reads 22.
 4. **Run 1** (about 40 minutes): steps 2 and 2b.
@@ -3640,7 +3643,13 @@ is broken.
   `Ready-` tag a bench run left.
 * **Accessibility on the launching terminal**, and `COMPUX_DISCLAIMED=1`, as in every
   section. The first AppleScript line for each app asks once for leave to control it:
-  allow TextEdit, Safari and Google Chrome.
+  allow TextEdit, Safari and Google Chrome. On macOS 27.3 a terminal not already in
+  Accessibility takes the grant under System & App Protection Override, as the slice-2
+  section says: TextEdit, Safari and Google Chrome, which are also the apps the menu
+  tool presses, each at **At Any Time** (never Ask First: a prompt mid-row spoils the
+  row), or Bypass System Protections for the sitting, removed afterwards. macOS's own
+  control indicator may appear; it is not compux's badge. Write down which pane the
+  grant came from (step 8).
 * **The fixture page.** It changes once, at the moment its URL names: its title becomes
   the tag the URL names, and so does its one field's value. Because the moment is in
   the URL, the time from the change to the answer is read on one clock.
@@ -4722,13 +4731,18 @@ as the other, a `window_title` wait of 3 s, which subscribes, and then an `appea
 wait, which does not. The bench prints each wait's `waited_ms`, looks and `outside_ms`,
 and the `outside_ms` verdict for each pair that both builds answered without refusing.
 
-`bench refused`, a broken system: before you start it, open System Settings, Privacy &
-Security, Accessibility, so that the 20 s only has to cover the switch, any password
-prompt and the return. When the bench asks, turn the launching terminal off there, then
-press return within 20 s. On the `window_title` wait the candidate must answer right
-after its first look, `refused: ax_action_failed: …`, the detail naming AXError `-25211`
-and where it failed (`AXObserverCreate`, or `AXTitleChanged`, the first name it asks
-for). Write down what the baseline answers in its 3 s. Turn the terminal back on.
+`bench refused`, a broken system: before you start it, open the pane the terminal's
+grant came from (step 0), System Settings, Privacy & Security, then Accessibility or
+System & App Protection Override, so that the 20 s only has to cover one switch, any
+password prompt and the return; every wait names Safari, so one switch is enough. When
+the bench asks, switch off whichever grant the terminal holds: its row in Accessibility,
+or under the Override Safari's row or Bypass System Protections. Then press return
+within 20 s. On the `window_title` wait the candidate must answer right after its first
+look, `refused: ax_action_failed: …`, the detail naming where it failed
+(`AXObserverCreate`, or `AXTitleChanged`, the first name it asks for) and the AXError:
+`-25211` for a withdrawn Accessibility row. Under the Override no code is known yet:
+write down what each build answers, and whether the candidate refused or went on the
+poll. Write down what the baseline answers in its 3 s. Switch that grant back on.
 
 `bench unanswered`, a busy application: the bench stops Safari itself for both builds'
 waits and lets it run again on every way out. Each look on the stopped Safari waits
@@ -4761,6 +4775,11 @@ changes nothing else. Read on the `all` lines of steps 2 and 2b:
 Steps 4 to 7 are pass or fail: a failure there is a defect to fix before shipping,
 whatever the rows say. The looks, messages and CPU of step 3 are written down beside
 the decision.
+
+The result names the pane the terminal's grant came from (step 0): whether the
+accessibility API, its notifications included, behaves the same under System & App
+Protection Override as under Accessibility is unverified, so a result holds for the
+pane it was measured under.
 
 **Left for the owner:** when a kind's latency ties within those margins, neither 10 ms
 faster nor slower, may step 3's looks, messages and CPU carry the decision?
