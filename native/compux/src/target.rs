@@ -469,6 +469,19 @@ pub fn unserved(what: &str) -> Failure {
     )
 }
 
+/// A window as a sentence names it: "App — Title", or, where either is empty, a
+/// phrase without it. A title is the window server's, which macOS leaves empty for
+/// another process's window without Screen Recording, so a sentence never counts
+/// on one.
+pub fn window_name(app: &str, title: &str) -> String {
+    match (app.is_empty(), title.is_empty()) {
+        (false, false) => format!("{app} — {title}"),
+        (false, true) => format!("the {app} window"),
+        (true, false) => format!("the window titled {title}"),
+        (true, true) => "the window".to_string(),
+    }
+}
+
 /// A request that names a semantic binding and needs what it does not serve: a
 /// picture of the window, a point in one, or the person's own pointer and keys.
 /// The one refusal of it, made in `before_dispatch`.
@@ -476,10 +489,10 @@ pub fn visual_required(target: &Target, need: &str) -> Failure {
     Failure::new(
         "visual_binding_required",
         format!(
-            "{need} needs a picture of the window or the person's pointer and keys, and {} — {} \
-             is bound semantic: work by control (`elements` and the verbs on a reference), or \
+            "{need} needs a picture of the window or the person's pointer and keys, and {} is \
+             bound semantic: work by control (`elements` and the verbs on a reference), or \
              select it again with mode visual",
-            target.app, target.title
+            window_name(&target.app, &target.title)
         ),
     )
 }
@@ -688,9 +701,9 @@ fn found(
         return Err(Failure::new(
             "target_minimized",
             format!(
-                "{} — {} is minimized or on another desktop, so there is nothing to see or act \
-                 in; ask the user to bring it back",
-                window.app, window.title
+                "{} is minimized or on another desktop, so there is nothing to see or act in; \
+                 ask the user to bring it back",
+                window_name(&window.app, &window.title)
             ),
         ));
     }
@@ -766,10 +779,10 @@ fn owned(window: &WindowFacts) -> Result<(), Failure> {
     Err(Failure::new(
         "target_binding_unavailable",
         format!(
-            "{} — {} does not say which process owns it (it sets no _NET_WM_PID), so a binding \
-             to it could not be told apart from a later window that reuses its id; work at the \
+            "{} does not say which process owns it (it sets no _NET_WM_PID), so a binding to it \
+             could not be told apart from a later window that reuses its id; work at the \
              display, or by control",
-            window.app, window.title
+            window_name(&window.app, &window.title)
         ),
     ))
 }
@@ -791,9 +804,9 @@ fn same_process(started_at: u64, now: Option<u64>, window: &WindowFacts) -> Resu
     Err(Failure::new(
         "target_unavailable",
         format!(
-            "the application that owned {} — {} — quit while it was being bound; take `windows` \
-             again and select a window of the one that is running",
-            window.app, window.title
+            "the application that owned {} quit while the window was being bound; take \
+             `windows` again and select a window of the one that is running",
+            window_name(&window.app, &window.title)
         ),
     ))
 }
@@ -945,7 +958,7 @@ fn accessible(
     };
     Err(Failure::new(
         "ax_binding_unavailable",
-        format!("{} — {}: {why}", window.app, window.title),
+        format!("{}: {why}", window_name(&window.app, &window.title)),
     ))
 }
 
@@ -1139,8 +1152,8 @@ fn still_accessible(
         Failure::new(
             "target_unavailable",
             format!(
-                "{} — {} {how}; take `windows` and select another",
-                target.app, target.title
+                "{} {how}; take `windows` and select another",
+                window_name(&target.app, &target.title)
             ),
         )
     };
@@ -1159,10 +1172,10 @@ fn still_accessible(
     Err(Failure::new(
         "ax_binding_unavailable",
         format!(
-            "the accessibility window {} — {} was bound through {unanswered}, so its controls \
+            "the accessibility window that {} was bound through {unanswered}, so its controls \
              cannot be reached: the Accessibility grant may have been withdrawn, or the \
              application is not responding",
-            target.app, target.title
+            window_name(&target.app, &target.title)
         ),
     ))
 }
@@ -1207,9 +1220,9 @@ fn still_there(
         return Err(Failure::new(
             "target_unavailable",
             format!(
-                "the application that owned {} — {} — is no longer running; select a window of \
-                 the one that is",
-                target.app, target.title
+                "the application that owned {} is no longer running; select a window of the one \
+                 that is",
+                window_name(&target.app, &target.title)
             ),
         ));
     }
@@ -1219,8 +1232,8 @@ fn still_there(
         Failure::new(
             "target_unavailable",
             format!(
-                "{} — {} is gone; take `windows` and select another",
-                target.app, target.title
+                "{} is gone; take `windows` and select another",
+                window_name(&target.app, &target.title)
             ),
         )
     })?;
@@ -1229,9 +1242,9 @@ fn still_there(
         return Err(Failure::new(
             "target_minimized",
             format!(
-                "{} — {} is minimized or on another desktop, so nothing can be seen or done in \
-                 it; ask the user to bring it back",
-                target.app, target.title
+                "{} is minimized or on another desktop, so nothing can be seen or done in it; ask \
+                 the user to bring it back",
+                window_name(&target.app, &target.title)
             ),
         ));
     }
@@ -1291,10 +1304,9 @@ pub fn control_surface(target: &mut Target, restarting: Restarting<'_>) -> Resul
         "control_surface_unavailable",
         format!(
             "the indicator that shows the user their window is being worked in is not up, so \
-             nothing may be done inside {} — {}{}. Tell the user computer use needs restarting, \
-             or work at the display level instead",
-            target.app,
-            target.title,
+             nothing may be done inside {}{}. Tell the user computer use needs restarting, or \
+             work at the display level instead",
+            window_name(&target.app, &target.title),
             match why {
                 Some(reason) => format!(" ({reason})"),
                 None => String::new(),
@@ -1341,10 +1353,10 @@ pub fn unobstructed(
         return Err(Failure::new(
             "target_obstructed",
             format!(
-                "{} — {} is in front of the target window at that point, so a click there would \
-                 reach it instead. Act on a control by name, aim somewhere the target is not \
-                 covered, or ask the user to move it",
-                covering.app, covering.title
+                "{} is in front of the target window at that point, so a click there would reach \
+                 it instead. Act on a control by name, aim somewhere the target is not covered, \
+                 or ask the user to move it",
+                window_name(&covering.app, &covering.title)
             ),
         ));
     }
@@ -2032,6 +2044,29 @@ mod tests {
             Live::Visual(seen) => seen,
             Live::Semantic => panic!("a visual binding answered no picture"),
         }
+    }
+
+    // A window is named whole where it has an application and a title, and
+    // without the missing half where it has not: the title macOS leaves empty
+    // without Screen Recording leaves no dangling dash or double space in a
+    // sentence about the window.
+    #[test]
+    fn a_window_with_no_title_is_named_without_a_dangling_dash() {
+        assert_eq!(window_name("Notes", "Groceries"), "Notes — Groceries");
+        assert_eq!(window_name("Notes", ""), "the Notes window");
+        assert_eq!(window_name("", "Groceries"), "the window titled Groceries");
+        assert_eq!(window_name("", ""), "the window");
+
+        let mut target = bound_target(1);
+        target.title = String::new();
+        let detail = visual_required(&target, "a click")
+            .detail
+            .unwrap_or_default();
+        assert!(
+            detail.contains("and the App200 window is bound semantic"),
+            "{detail}"
+        );
+        assert!(!detail.contains('—') && !detail.contains("  "), "{detail}");
     }
 
     // Reported, never guessed at: a window of the same application that was not

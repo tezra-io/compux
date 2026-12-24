@@ -1194,7 +1194,9 @@ used as before.
 protocol 11 had, rows with a `region` on one display and an observation. With `"semantic"` it lists from the window
 server alone, the listing `select_target` binds from: the on-screen windows a person works in, of every display,
 front to back, at most 40. A row is `id`, `app`, `title`, `focused` and `identity`, with no `region`, and the reply has
-no `observation_id`: no display is read and nothing is captured. Its identities are read as any listing's are
+no `observation_id`: no display is read and nothing is captured. `title` is still the window server's name for the
+window, which macOS leaves empty for another process's window without Screen Recording, so it may be `""` here, in
+the selection's reply and in the sentences that name the window; the binding never needs it. Its identities are read as any listing's are
 (§10.1), within the same wait, and a Stop ends it `cancelled`. A window server that will not list its windows is
 answered as the visual listing answers it, a code that begins `enumerate windows:`. A semantic listing, or a semantic
 `select_target`, that names a `display` is `invalid_argument`, and nothing is bound; `"display":null` names none.

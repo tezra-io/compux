@@ -5897,7 +5897,10 @@ fn elements_rooted(
         nodes: placed,
         owner: Some((target.pid, target.started_at)),
         truncated: found.truncated,
-        note: Some(format!("read {} — {}", target.app, target.title)),
+        note: Some(format!(
+            "read {}",
+            target::window_name(&target.app, &target.title)
+        )),
         messages,
     };
 

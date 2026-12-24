@@ -456,7 +456,9 @@ defmodule Compux do
 
   `mode: :semantic` (v13) lists the windows a semantic binding is made from instead:
   the on-screen windows of every display, front to back, with no `region`, no
-  `observation_id` and nothing captured to measure one, and no `:display`.
+  `observation_id` and nothing captured to measure one, and no `:display`. A
+  `title` there is still the one Screen Recording gates, so it may be `""`; the
+  binding never needs it.
   """
   @spec windows(t(), keyword()) :: response()
   def windows(%__MODULE__{} = cu, opts \\ []) do
