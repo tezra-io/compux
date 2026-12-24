@@ -573,24 +573,70 @@ pub trait Ax {
     fn retain_again(&self, owner: &Rc<dyn Ax>, handle: Handle) -> Option<Retained>;
 
     /// What one condition wait on this application parks on between its looks,
-    /// subscribed before it is returned, so a look made after it misses nothing the
-    /// application announces. Asked only for a condition whose every change is
-    /// announced. macOS watches the application's accessibility notifications; a
-    /// platform this build watches nothing on answers [`Unwatched`]. A refusal is
-    /// why it could not subscribe, and ends the wait.
-    fn watch(&self, pid: i32) -> Result<Box<dyn Watch>, Refusal>;
+    /// subscribed to what `needs` names before it is returned, so a look made after
+    /// it misses nothing the application announces. Asked only for a condition
+    /// whose every change is announced. `left` is how long is left to subscribe in,
+    /// asked before each registration; nothing is asked once it answers 0.
+    ///
+    /// macOS watches the application's accessibility notifications, and answers
+    /// [`Unwatched`] unless every registration was taken ([`take_each`]); a
+    /// platform this build watches nothing on always answers [`Unwatched`]. A
+    /// refusal is a system that cannot watch at all, and ends the wait.
+    fn watch(
+        &self,
+        pid: i32,
+        needs: Needs,
+        left: &mut dyn FnMut() -> u64,
+    ) -> Result<Box<dyn Watch>, Refusal>;
 }
+
+/// What one condition wait needs announced (M119).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Needs {
+    /// The notifications, by their macOS names, that announce every change able
+    /// to make the condition hold ([`crate::semantic::Condition::announced`]).
+    pub names: &'static [&'static str],
+    /// The control the condition reads, when it reads one. Each name is asked
+    /// for on it as well as on the application: an application's own
+    /// registration is not guaranteed to hear its descendants' `AXValueChanged`
+    /// (the capture engine registers on the focused field for the same reason).
+    pub control: Option<Handle>,
+}
+
+/// Which element one registration of a wait is on.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum On {
+    Application,
+    Control,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl On {
+    fn word(self) -> &'static str {
+        match self {
+            On::Application => "application",
+            On::Control => "control",
+        }
+    }
+}
+
+/// One notification asked for on one element.
+#[cfg(any(target_os = "macos", test))]
+pub type Registration = (On, &'static str);
 
 /// What a condition wait parks on between two looks (M119): the application's own
 /// announcements that something changed, where the platform has them.
 ///
 /// An announcement is a hint and never an answer. It only brings the next look
 /// forward, and only a look proves the condition, so one that never comes costs
-/// latency and nothing else: the wait's tick still looks. A watch belongs to one
-/// wait, and dropping it unsubscribes, on every way out of the wait.
+/// latency and nothing else: the wait's tick still looks. The watch changes when
+/// a wait looks, never what it answers. A watch belongs to one wait, and dropping
+/// it unsubscribes, on every way out of the wait.
 pub trait Watch {
-    /// Whether anything is announced at all. A watch that hears nothing leaves the
-    /// wait looking at its poll, as a wait looked before there were watches.
+    /// Whether every change the wait needs announced is: true only for a watch
+    /// that took every registration it asked for. Any other leaves the wait
+    /// looking at its poll, as a wait looked before there were watches.
     fn announces(&self) -> bool;
 
     /// Wait up to `ms` on `clock`, back at the first announcement when `wake`.
@@ -600,7 +646,8 @@ pub trait Watch {
 }
 
 /// The watch of a wait that subscribes to nothing: one on a platform this build
-/// watches nothing on, or on a condition no announcement could serve. No
+/// watches nothing on, on a condition no announcement could serve, or on an
+/// application that did not take every registration the wait needed. No
 /// announcement ever comes, and a park is a sleep.
 pub struct Unwatched;
 
@@ -842,6 +889,103 @@ pub fn window_id_answer(code: i32, id: u32) -> Result<u32, Unread> {
     }
 }
 
+/// AXError `kAXErrorNotificationUnsupported`: the application never posts it.
+#[cfg(any(target_os = "macos", test))]
+const NOTIFICATION_UNSUPPORTED: i32 = -25207;
+
+/// What one registration of a wait's watch came to (M119).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subscription {
+    /// The application will announce it.
+    Taken,
+    /// The application won't post it, or can't right now: it does not post that
+    /// notification, does not implement it, has quit, or is busy or still
+    /// launching (the capture engine sees a launching application refuse and then
+    /// work). The wait does not hear it, and looks at the poll unless every
+    /// registration was taken: the reads decide the answer, as the poll's did.
+    NotTaken,
+    /// compux or the system is broken: accessibility is off (-25211), or the
+    /// call failed (-25200), was malformed (-25201), named an observer that is no
+    /// longer one (-25203), or repeated a registration this observer holds
+    /// (-25209), or answered a code no registration is documented to answer. The
+    /// wait is refused, loud, rather than run on a watch nobody can trust.
+    Broken,
+}
+
+/// What an application's answer to one registration means ([`Subscription`]).
+#[cfg(any(target_os = "macos", test))]
+pub fn subscription(code: i32) -> Subscription {
+    match code {
+        0 => Subscription::Taken,
+        NOTIFICATION_UNSUPPORTED | NOT_IMPLEMENTED | INVALID_UI_ELEMENT | CANNOT_COMPLETE => {
+            Subscription::NotTaken
+        }
+        _ => Subscription::Broken,
+    }
+}
+
+/// Take every registration `needs` asks for, one at a time through `add`: each
+/// name on the application, then each on the control. `add` is given the
+/// messaging timeout for its message, never more than a read's and never more
+/// than `left` answers is left, and answers the AXError.
+///
+/// What was taken comes back, in order, as what the watch must remove, beside
+/// whether every registration was. Asking stops at the first that is not taken,
+/// and once `left` answers 0 (the wait's time ran out, or a pause): a wait
+/// that missed one name looks at the poll whatever else it took, so asking for
+/// the rest would only spend messages. That stop writes one line on stderr,
+/// with the pid, the name and the code and never anything the application
+/// holds, so a wait on the poll is never silent. A broken system is a refusal.
+#[cfg(any(target_os = "macos", test))]
+pub fn take_each(
+    pid: i32,
+    needs: Needs,
+    left: &mut dyn FnMut() -> u64,
+    mut add: impl FnMut(Registration, u64) -> i32,
+) -> (Vec<Registration>, Result<bool, Refusal>) {
+    let on = [Some(On::Application), needs.control.map(|_| On::Control)];
+    let wanted = on
+        .into_iter()
+        .flatten()
+        .flat_map(|on| needs.names.iter().map(move |name| (on, *name)));
+    let mut taken = Vec::new();
+    for (on, name) in wanted {
+        let ms = left().min(READ_TIMEOUT_MS);
+        if ms == 0 {
+            eprintln!(
+                "compux: wait: pid {pid}: no time left to subscribe to {name} on the {}: this \
+                 wait looks at the poll",
+                on.word()
+            );
+            return (taken, Ok(false));
+        }
+        let code = add((on, name), ms);
+        match subscription(code) {
+            Subscription::Taken => taken.push((on, name)),
+            Subscription::NotTaken => {
+                eprintln!(
+                    "compux: wait: pid {pid}: {name} on the {} not taken (AXError {code}): this \
+                     wait looks at the poll",
+                    on.word()
+                );
+                return (taken, Ok(false));
+            }
+            Subscription::Broken => {
+                let why = format!("could not watch the application for {name} (AXError {code})");
+                return (taken, Err(Refusal::new(false, why)));
+            }
+        }
+    }
+    (taken, Ok(true))
+}
+
+/// The most a watch spends removing its registrations once its wait has ended,
+/// all of them together: the time between a wait's end and its reply that the
+/// watch is answerable for. Held below the reply's margin (`main.rs`), which it
+/// shares with the last look's own messages.
+pub const REMOVAL_BUDGET_MS: u64 = 100;
+
 // --- accessibility activation: the decision, apart from the FFI ----------------
 
 /// AXError `kAXErrorNotImplemented` — what a process that does not implement the
@@ -933,8 +1077,9 @@ pub fn switched(code: i32, read_back: Option<bool>) -> Switched {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{
-        Ax, Clock, Expander, Facts, Focus, Frame, Handle, Refusal, Retained, Route, Routes, States,
-        Switched, Unread, Watch, Write, CANNOT_COMPLETE, INVALID_UI_ELEMENT, READ_TIMEOUT_MS,
+        take_each, Ax, Clock, Expander, Facts, Focus, Frame, Handle, Needs, On, Refusal,
+        Registration, Retained, Route, Routes, States, Switched, Unread, Unwatched, Watch, Write,
+        CANNOT_COMPLETE, INVALID_UI_ELEMENT, READ_TIMEOUT_MS, REMOVAL_BUDGET_MS,
     };
     use core_foundation::array::CFArray;
     use core_foundation::base::{CFType, CFTypeRef, TCFType};
@@ -948,7 +1093,7 @@ mod mac {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// A control's own action list is a handful of names; anything longer is a
     /// broken accessibility implementation, not a control with opinions.
@@ -1735,8 +1880,19 @@ mod mac {
             Some(Retained::new(self.hold(&element), owner.clone()))
         }
 
-        fn watch(&self, pid: i32) -> Result<Box<dyn Watch>, Refusal> {
-            Ok(Box::new(Observer::subscribe(pid, self.messages.clone())?))
+        fn watch(
+            &self,
+            pid: i32,
+            needs: Needs,
+            left: &mut dyn FnMut() -> u64,
+        ) -> Result<Box<dyn Watch>, Refusal> {
+            let control = needs.control.and_then(|handle| self.element(handle));
+            Ok(
+                match subscribe(pid, needs, control, left, self.messages.clone())? {
+                    Some(watching) => Box::new(watching),
+                    None => Box::new(Unwatched),
+                },
+            )
         }
     }
 
@@ -2241,34 +2397,12 @@ mod mac {
 
     // --- the observer one wait parks on (M119) ---------------------------------
 
-    /// What a wait subscribes to on the application: what can change a condition of
-    /// each kind a wait reads (§5.1) — a control created, destroyed, renamed or
-    /// re-valued, a list or layout that moved, a window, sheet or menu that opened or
-    /// closed, and focus. Being enabled has no notification of its own: a wait for
-    /// one is answered by the tick, or by whatever else the change moved.
-    const WAKES: [&str; 12] = [
-        "AXCreated",
-        "AXUIElementDestroyed",
-        "AXValueChanged",
-        "AXTitleChanged",
-        "AXLayoutChanged",
-        "AXRowCountChanged",
-        "AXWindowCreated",
-        "AXSheetCreated",
-        "AXMenuOpened",
-        "AXMenuClosed",
-        "AXFocusedWindowChanged",
-        "AXFocusedUIElementChanged",
-    ];
-
-    /// AXError `kAXErrorNotificationUnsupported`: the application never posts it.
-    const NOTIFICATION_UNSUPPORTED: i32 = -25207;
-
     /// The run loop mode a wait parks in. Its own, so its observer's source runs
     /// only while the wait parks, and nothing else of this thread's runs then.
     const WAIT_MODE: &str = "compux.wait";
 
-    /// One wait's observer of one application.
+    /// One wait's observer of one application, holding every registration the
+    /// wait needed: one that missed any is never handed to a wait ([`subscribe`]).
     ///
     /// Its source sits on the run loop of the thread that runs the wait — the
     /// worker, which runs nothing else meanwhile — in [`WAIT_MODE`], and that
@@ -2281,87 +2415,94 @@ mod mac {
         parked: Parked,
         observer: CFType,
         app: CFType,
-        subscribed: Vec<&'static str>,
+        /// The control the condition reads, when it reads one the platform holds.
+        control: Option<CFType>,
+        taken: Vec<Registration>,
         /// Set by the callback, cleared by each park that reads it.
         heard: Box<Cell<bool>>,
         messages: Arc<AtomicU64>,
     }
 
+    /// Subscribe a wait to what it `needs` before anything is read ([`take_each`]).
+    /// `None` when the application did not take every registration, or the time
+    /// to ask ran out: what was taken is removed at once, and the wait looks at
+    /// the poll. A system that cannot watch at all is a refusal, and the detail
+    /// names the call or the notification and the AXError.
+    fn subscribe(
+        pid: i32,
+        needs: Needs,
+        control: Option<CFType>,
+        left: &mut dyn FnMut() -> u64,
+        messages: Arc<AtomicU64>,
+    ) -> Result<Option<Observer>, Refusal> {
+        let app = application_element(pid).ok_or_else(|| {
+            Refusal::new(false, format!("no application with pid {pid} to watch"))
+        })?;
+        let mut raw: AXObserverRef = std::ptr::null_mut();
+        let code = unsafe { AXObserverCreate(pid, heard, &mut raw) };
+        if code != 0 || raw.is_null() {
+            return Err(Refusal::new(
+                false,
+                format!("could not observe the application (AXObserverCreate: AXError {code})"),
+            ));
+        }
+        // SAFETY: a +1 reference the create rule hands over, checked non-null.
+        let observer = unsafe { CFType::wrap_under_create_rule(raw.cast_const()) };
+        let source = unsafe { AXObserverGetRunLoopSource(raw) };
+        if source.is_null() {
+            return Err(Refusal::new(
+                false,
+                "the application's observer has no run loop source",
+            ));
+        }
+        // SAFETY: the observer's own source, checked non-null, retained here for
+        // as long as it is on the run loop.
+        let source = unsafe { CFRunLoopSource::wrap_under_get_rule(source.cast()) };
+        let mut watching = Observer {
+            parked: Parked::new(source),
+            observer,
+            app,
+            control,
+            taken: Vec::new(),
+            heard: Box::new(Cell::new(false)),
+            messages,
+        };
+        let (taken, every) = take_each(pid, needs, left, |registration, timeout_ms| {
+            watching.add(registration, timeout_ms)
+        });
+        watching.taken = taken;
+        Ok(every?.then_some(watching))
+    }
+
     impl Observer {
-        /// Subscribe to [`WAKES`] on the application before anything is read.
-        ///
-        /// A name the application never posts, or an application that is gone, is
-        /// not subscribed to: a change only it would announce is found by the
-        /// wait's tick, and a look reads an application that quit as it always
-        /// did. Every other refusal ends the wait, and the detail names it.
-        fn subscribe(pid: i32, messages: Arc<AtomicU64>) -> Result<Observer, Refusal> {
-            let app = application_element(pid).ok_or_else(|| {
-                Refusal::new(false, format!("no application with pid {pid} to watch"))
-            })?;
-            let mut raw: AXObserverRef = std::ptr::null_mut();
-            let code = unsafe { AXObserverCreate(pid, heard, &mut raw) };
-            if code != 0 || raw.is_null() {
-                return Err(Refusal::new(
-                    false,
-                    format!("could not observe the application (AXObserverCreate: AXError {code})"),
-                ));
+        /// The element a registration is on. `None` for a control the platform
+        /// no longer holds.
+        fn element(&self, on: On) -> Option<&CFType> {
+            match on {
+                On::Application => Some(&self.app),
+                On::Control => self.control.as_ref(),
             }
-            // SAFETY: a +1 reference the create rule hands over, checked non-null.
-            let observer = unsafe { CFType::wrap_under_create_rule(raw.cast_const()) };
-            let source = unsafe { AXObserverGetRunLoopSource(raw) };
-            if source.is_null() {
-                return Err(Refusal::new(
-                    false,
-                    "the application's observer has no run loop source",
-                ));
-            }
-            // SAFETY: the observer's own source, checked non-null, retained here for
-            // as long as it is on the run loop.
-            let source = unsafe { CFRunLoopSource::wrap_under_get_rule(source.cast()) };
-            let mut watching = Observer {
-                parked: Parked::new(source),
-                observer,
-                app,
-                subscribed: Vec::new(),
-                heard: Box::new(Cell::new(false)),
-                messages,
-            };
-            unsafe { prepare(&watching.app, READ_TIMEOUT_MS) };
-            for name in WAKES {
-                if !watching.subscribe_to(name)? {
-                    break;
-                }
-            }
-            Ok(watching)
         }
 
-        /// One registration. `false` once the application is gone, when nothing
-        /// more can be subscribed to.
-        fn subscribe_to(&mut self, name: &'static str) -> Result<bool, Refusal> {
+        /// One registration, with its own messaging timeout: the AXError. A
+        /// control the platform no longer holds answers as one that is gone.
+        fn add(&self, (on, name): Registration, timeout_ms: u64) -> i32 {
+            let Some(element) = self.element(on) else {
+                return INVALID_UI_ELEMENT;
+            };
             let notification = CFString::new(name);
             let refcon: *const Cell<bool> = &*self.heard;
             self.messages.fetch_add(1, Ordering::Relaxed);
             // SAFETY: the observer and the element are live CF objects this holds;
             // `refcon` is the boxed flag, which outlives the source (`parked`).
-            let code = unsafe {
+            unsafe {
+                prepare(element, timeout_ms);
                 AXObserverAddNotification(
                     self.observer.as_CFTypeRef().cast_mut(),
-                    self.app.as_CFTypeRef(),
+                    element.as_CFTypeRef(),
                     notification.as_concrete_TypeRef(),
                     refcon.cast_mut().cast(),
                 )
-            };
-            match code {
-                0 => {
-                    self.subscribed.push(name);
-                    Ok(true)
-                }
-                NOTIFICATION_UNSUPPORTED => Ok(true),
-                INVALID_UI_ELEMENT => Ok(false),
-                code => Err(Refusal::new(
-                    code == CANNOT_COMPLETE,
-                    format!("could not watch the application for {name} (AXError {code})"),
-                )),
             }
         }
     }
@@ -2380,6 +2521,8 @@ mod mac {
     }
 
     impl Watch for Observer {
+        /// Every registration the wait needed was taken: an observer that missed
+        /// one is never handed to a wait.
         fn announces(&self) -> bool {
             true
         }
@@ -2391,19 +2534,37 @@ mod mac {
     }
 
     impl Drop for Observer {
-        /// Unsubscribe what was subscribed, stopping at the first removal that
-        /// cannot land: an application that quit or stopped answering would only
-        /// spend a timeout on each. Releasing the observer then closes its port, so
-        /// nothing it was still subscribed to reaches this process again.
+        /// Remove every registration taken, one message each, all of them within
+        /// [`REMOVAL_BUDGET_MS`]: each message's timeout is what is left of it.
+        /// Removing stops at the first removal the application cannot answer (it
+        /// quit, or stayed busy past the timeout), which would only spend the rest
+        /// on the same answer, and once the budget is spent. Releasing the observer
+        /// then closes its port, so a registration left behind never reaches this
+        /// process again. The budget is what bounds the time between a wait's end
+        /// and its reply that removal adds, on every way out of the wait.
         fn drop(&mut self) {
-            for name in &self.subscribed {
+            let started = Instant::now();
+            for (on, name) in &self.taken {
+                let spent = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let left = REMOVAL_BUDGET_MS.saturating_sub(spent);
+                if left == 0 {
+                    eprintln!(
+                        "compux: wait: removals spent their {REMOVAL_BUDGET_MS} ms before {name}: \
+                         the observer's release ends the rest"
+                    );
+                    break;
+                }
+                let Some(element) = self.element(*on) else {
+                    continue;
+                };
                 let notification = CFString::new(name);
                 self.messages.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: as at `subscribe_to`.
+                // SAFETY: as at `add`.
                 let code = unsafe {
+                    prepare(element, left);
                     AXObserverRemoveNotification(
                         self.observer.as_CFTypeRef().cast_mut(),
-                        self.app.as_CFTypeRef(),
+                        element.as_CFTypeRef(),
                         notification.as_concrete_TypeRef(),
                     )
                 };
@@ -2617,8 +2778,8 @@ pub use crate::linux::atspi::Real;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod stub {
     use super::{
-        Ax, Facts, Focus, Handle, Refusal, Retained, Route, Routes, States, Unread, Unwatched,
-        Watch, Write,
+        Ax, Facts, Focus, Handle, Needs, Refusal, Retained, Route, Routes, States, Unread,
+        Unwatched, Watch, Write,
     };
     use std::rc::Rc;
 
@@ -2757,7 +2918,12 @@ mod stub {
             None
         }
 
-        fn watch(&self, _pid: i32) -> Result<Box<dyn Watch>, Refusal> {
+        fn watch(
+            &self,
+            _pid: i32,
+            _needs: Needs,
+            _left: &mut dyn FnMut() -> u64,
+        ) -> Result<Box<dyn Watch>, Refusal> {
             Ok(Box::new(Unwatched))
         }
     }
@@ -3450,17 +3616,32 @@ pub struct Announcing {
     /// When the application announces a change, on the wait's clock, in any order;
     /// a time given twice is two announcements.
     pub at: Vec<u64>,
-    /// What subscribing answers instead of a watch.
+    /// What creating the observer answers instead of one: a system that cannot
+    /// watch at all.
     pub refuses: Option<Refusal>,
-    /// Run while the watch subscribes, before it is handed back: a change that
-    /// lands then, which nothing announces.
-    pub during_subscription: Option<Box<dyn FnOnce()>>,
+    /// The AXError the application answers a registration; one not listed is
+    /// taken.
+    pub answers: Vec<(Registration, i32)>,
+    /// Run as each registration is asked for, with how many were asked for
+    /// before it: a change that lands while the watch subscribes, which nothing
+    /// announces, time that passes, a pause.
+    pub as_asked: Option<Box<dyn FnMut(usize)>>,
     /// Run as every park starts, with the clock's time: a change the application
     /// makes then, a pause, a window that closes.
     pub at_park: Option<Box<dyn FnMut(u64)>>,
+    /// From this time on the clock every park is refused, as a run loop with
+    /// nothing left in the wait's mode is on macOS.
+    pub parks_refused_from: Option<u64>,
     /// Watches made, and how many of them are subscribed still.
     pub made: usize,
     pub subscribed: usize,
+    /// Every registration asked for, in order, with the messaging timeout it
+    /// was asked with, and how many are held still.
+    pub asked: Vec<(Registration, u64)>,
+    pub held: usize,
+    /// The messages the watches sent: one for each registration asked for, taken
+    /// or not, and one for each removed, as on macOS.
+    pub messages: u64,
     /// Parks, and the parks an announcement ended early.
     pub parks: usize,
     pub woken: usize,
@@ -3468,40 +3649,81 @@ pub struct Announcing {
 
 #[cfg(test)]
 impl Announcing {
-    /// A watch on this script, subscribed as a platform's is: refused, or counted
-    /// subscribed until it is dropped.
-    pub fn watch(script: &Rc<RefCell<Announcing>>) -> Result<Box<dyn Watch>, Refusal> {
-        let mut announcing = script.borrow_mut();
-        if let Some(refusal) = announcing.refuses.clone() {
-            return Err(refusal);
-        }
-        announcing.made += 1;
-        announcing.subscribed += 1;
-        if let Some(change) = announcing.during_subscription.take() {
-            change();
-        }
-        Ok(Box::new(Announced(script.clone())))
+    /// A watch on this script, subscribed as a platform's is ([`take_each`]): a
+    /// refusal, a watch holding every registration `needs` asks for, or, where
+    /// one was not taken, [`Unwatched`] with what was taken removed.
+    pub fn watch(
+        script: &Rc<RefCell<Announcing>>,
+        pid: i32,
+        needs: Needs,
+        left: &mut dyn FnMut() -> u64,
+    ) -> Result<Box<dyn Watch>, Refusal> {
+        let (taken, every) = {
+            let mut announcing = script.borrow_mut();
+            if let Some(refusal) = announcing.refuses.clone() {
+                return Err(refusal);
+            }
+            announcing.made += 1;
+            announcing.subscribed += 1;
+            let answers = announcing.answers.clone();
+            let (taken, every) = take_each(pid, needs, left, |registration, timeout_ms| {
+                let before = announcing.asked.len();
+                if let Some(change) = announcing.as_asked.as_mut() {
+                    change(before);
+                }
+                announcing.messages += 1;
+                announcing.asked.push((registration, timeout_ms));
+                answers
+                    .iter()
+                    .find(|(asked, _)| *asked == registration)
+                    .map_or(0, |(_, code)| *code)
+            });
+            announcing.held += taken.len();
+            (taken.len(), every)
+        };
+        let watch = Announced {
+            script: script.clone(),
+            taken,
+        };
+        Ok(if every? {
+            Box::new(watch)
+        } else {
+            Box::new(Unwatched)
+        })
     }
 }
 
-/// A watch on a scripted application's announcements.
+/// A watch on a scripted application's announcements, holding `taken`
+/// registrations.
 #[cfg(test)]
-struct Announced(Rc<RefCell<Announcing>>);
+struct Announced {
+    script: Rc<RefCell<Announcing>>,
+    taken: usize,
+}
 
 #[cfg(test)]
 impl Watch for Announced {
     fn announces(&self) -> bool {
-        !self.0.borrow().deaf
+        !self.script.borrow().deaf
     }
 
     /// Back at the first announcement due by the park's end when `wake`, else at
     /// its end. Every announcement due by then is heard, and none twice.
     fn park(&mut self, ms: u64, clock: &dyn Clock, wake: bool) -> Result<bool, Refusal> {
         let now = clock.now_ms();
-        let mut announcing = self.0.borrow_mut();
+        let mut announcing = self.script.borrow_mut();
         announcing.parks += 1;
         if let Some(change) = announcing.at_park.as_mut() {
             change(now);
+        }
+        if announcing
+            .parks_refused_from
+            .is_some_and(|from| now >= from)
+        {
+            return Err(Refusal::new(
+                false,
+                "the wait's observer is no longer on its run loop",
+            ));
         }
         if announcing.deaf {
             clock.sleep(ms);
@@ -3528,10 +3750,14 @@ impl Watch for Announced {
     }
 }
 
+/// Every registration it holds is removed, one message each.
 #[cfg(test)]
 impl Drop for Announced {
     fn drop(&mut self) {
-        self.0.borrow_mut().subscribed -= 1;
+        let mut announcing = self.script.borrow_mut();
+        announcing.subscribed -= 1;
+        announcing.held -= self.taken;
+        announcing.messages += self.taken as u64;
     }
 }
 
@@ -3778,8 +4004,14 @@ impl Ax for Recorder {
         }
     }
 
+    /// Its own, and those its watches sent ([`Announcing::messages`]).
     fn messages(&self) -> u64 {
-        self.state().messages
+        let state = self.state();
+        let watched = state
+            .announcing
+            .as_ref()
+            .map_or(0, |script| script.borrow().messages);
+        state.messages + watched
     }
 
     fn routes(&self, handle: Handle) -> Routes {
@@ -3958,18 +4190,18 @@ impl Ax for Recorder {
         Some(Recorder::retain(&mut state, slot, owner))
     }
 
-    /// A subscription is a message to the application, as on macOS: a script
-    /// counts one for each it is asked for, taken or refused.
-    fn watch(&self, _pid: i32) -> Result<Box<dyn Watch>, Refusal> {
-        let script = {
-            let mut state = self.state();
-            if state.announcing.is_some() {
-                state.messages += 1;
-            }
-            state.announcing.clone()
-        };
+    /// Subscribed as its script says ([`Announcing::watch`]), whose messages
+    /// [`Ax::messages`] counts too; with no script there is nothing to subscribe
+    /// to, as every application was to a wait before there were watches.
+    fn watch(
+        &self,
+        pid: i32,
+        needs: Needs,
+        left: &mut dyn FnMut() -> u64,
+    ) -> Result<Box<dyn Watch>, Refusal> {
+        let script = self.state().announcing.clone();
         match script {
-            Some(script) => Announcing::watch(&script),
+            Some(script) => Announcing::watch(&script, pid, needs, left),
             None => Ok(Box::new(Unwatched)),
         }
     }
@@ -4072,6 +4304,128 @@ mod tests {
         assert_eq!(
             window_id_answer(ATTRIBUTE_UNSUPPORTED, 0),
             Err(Unread::Refused)
+        );
+    }
+
+    // What an application answers one registration of a wait's watch is one of
+    // three facts. A name it won't post, or can't right now, is not taken, and
+    // the wait looks at the poll; a broken compux or system is a refusal; so is
+    // any code no registration is documented to answer.
+    #[test]
+    fn every_answer_to_a_registration_is_classified() {
+        let rows = [
+            (0, Subscription::Taken),
+            (-25207, Subscription::NotTaken),
+            (-25208, Subscription::NotTaken),
+            (-25202, Subscription::NotTaken),
+            (-25204, Subscription::NotTaken),
+            (-25211, Subscription::Broken),
+            (-25200, Subscription::Broken),
+            (-25201, Subscription::Broken),
+            (-25203, Subscription::Broken),
+            (-25209, Subscription::Broken),
+            (ATTRIBUTE_UNSUPPORTED, Subscription::Broken),
+            (NO_VALUE, Subscription::Broken),
+            (1, Subscription::Broken),
+        ];
+        for (code, meant) in rows {
+            assert_eq!(subscription(code), meant, "AXError {code}");
+        }
+    }
+
+    /// A registration's answer, scripted: every one taken but those listed.
+    fn answering(refused: &[(Registration, i32)]) -> impl FnMut(Registration, u64) -> i32 + '_ {
+        move |registration, _timeout_ms| {
+            refused
+                .iter()
+                .find(|(asked, _)| *asked == registration)
+                .map_or(0, |(_, code)| *code)
+        }
+    }
+
+    const NAMES: &[&str] = &["AXTitleChanged", "AXWindowCreated"];
+
+    // A watch asks for each name on the application, then on the control, each
+    // with a read's timeout or what is left if less, and takes them all.
+    #[test]
+    fn a_watch_asks_for_each_name_on_the_application_then_the_control() {
+        let needs = Needs {
+            names: NAMES,
+            control: Some(Handle(9)),
+        };
+        let mut asked = Vec::new();
+        let mut lefts = [1_000, 1_000, 1_000, 40].into_iter();
+        let (taken, every) = take_each(
+            7,
+            needs,
+            &mut || lefts.next().unwrap_or(0),
+            |registration, timeout_ms| {
+                asked.push((registration, timeout_ms));
+                0
+            },
+        );
+        let wanted = vec![
+            (On::Application, "AXTitleChanged"),
+            (On::Application, "AXWindowCreated"),
+            (On::Control, "AXTitleChanged"),
+            (On::Control, "AXWindowCreated"),
+        ];
+        assert_eq!((taken, every), (wanted.clone(), Ok(true)));
+        let timeouts: Vec<u64> = asked.iter().map(|(_, ms)| *ms).collect();
+        assert_eq!(
+            timeouts,
+            vec![READ_TIMEOUT_MS, READ_TIMEOUT_MS, READ_TIMEOUT_MS, 40]
+        );
+    }
+
+    // Asking stops at the first registration not taken, whatever the reason the
+    // application gave, and when no time is left: the wait looks at the poll, so
+    // the rest would only spend messages. What was taken comes back to be removed.
+    #[test]
+    fn a_watch_stops_asking_at_the_first_name_not_taken_or_when_time_runs_out() {
+        let needs = Needs {
+            names: NAMES,
+            control: None,
+        };
+        let window = (On::Application, "AXWindowCreated");
+        let title = (On::Application, "AXTitleChanged");
+        for code in [-25207, -25208, -25202, -25204] {
+            let refused = [(window, code)];
+            let (taken, every) = take_each(7, needs, &mut || 1_000, answering(&refused));
+            assert_eq!((taken, every), (vec![title], Ok(false)), "AXError {code}");
+
+            let refused = [(title, code)];
+            let mut asked = 0;
+            let mut add = answering(&refused);
+            let (taken, every) = take_each(7, needs, &mut || 1_000, |registration, ms| {
+                asked += 1;
+                add(registration, ms)
+            });
+            assert_eq!((taken, every, asked), (Vec::new(), Ok(false), 1));
+        }
+
+        let mut lefts = [1_000, 0].into_iter();
+        let (taken, every) = take_each(7, needs, &mut || lefts.next().unwrap_or(0), answering(&[]));
+        assert_eq!((taken, every), (vec![title], Ok(false)));
+    }
+
+    // A broken system refuses the wait, the detail naming the notification and
+    // the code, and what was taken before it still comes back to be removed.
+    #[test]
+    fn a_broken_system_refuses_the_watch_and_hands_back_what_it_took() {
+        let needs = Needs {
+            names: NAMES,
+            control: None,
+        };
+        let refused = [((On::Application, "AXWindowCreated"), -25211)];
+        let (taken, every) = take_each(7, needs, &mut || 1_000, answering(&refused));
+        assert_eq!(taken, vec![(On::Application, "AXTitleChanged")]);
+        let refusal = every.expect_err("refused");
+        assert!(!refusal.sent());
+        let detail = refusal.detail();
+        assert!(
+            detail.contains("AXWindowCreated") && detail.contains("-25211"),
+            "{detail}"
         );
     }
 

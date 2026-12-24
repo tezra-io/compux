@@ -953,6 +953,10 @@ fn picture_need(request: &wire::Request) -> Option<&str> {
 /// much back rather than answer late.
 const DEADLINE_MARGIN_MS: u64 = 250;
 
+// What a wait's watch may spend removing its registrations once the wait has
+// ended (M119) fits inside that margin, with room left for the reply.
+const _: () = assert!(ax::REMOVAL_BUDGET_MS < DEADLINE_MARGIN_MS);
+
 /// Does this request read or act on controls through the accessibility API? A
 /// check that waits on the tree does, whatever the action.
 fn reads_controls(request: &wire::Request) -> bool {
@@ -11852,21 +11856,22 @@ mod tests {
         assert!(app.performed().is_empty());
     }
 
-    // A wait on an announced kind that cannot watch the application (M119) ends
-    // with why, in the code an accessibility message that failed carries, before it
-    // reads anything; it never looks at the poll instead. After an input, the
-    // receipt still says the input went out. A wait on any other kind subscribes to
-    // nothing, so the same application answers it as it always did.
+    // A wait on an announced kind where the system cannot watch the application
+    // (M119), accessibility off, ends with why, in the code an accessibility
+    // message that failed carries, before it reads anything; it never looks at the
+    // poll instead. After an input, the receipt still says the input went out. A
+    // wait on any other kind subscribes to nothing, so the same application
+    // answers it as it always did.
     #[test]
     fn a_wait_that_cannot_watch_the_application_says_why() {
         let gate = Gate::new("boot-1".to_string(), StepClock::new());
         let app = controls_app();
         let (mut worker, observation) = worker_listing(&gate, &app);
         let script = Rc::new(std::cell::RefCell::new(ax::Announcing {
-            refuses: Some(ax::Refusal::new(
-                false,
-                "could not watch the application for AXCreated (AXError -25211)",
-            )),
+            answers: vec![
+                ((ax::On::Application, "AXMenuOpened"), -25211),
+                ((ax::On::Application, "AXTitleChanged"), -25211),
+            ],
             ..ax::Announcing::default()
         }));
         app.announces(&script);
@@ -11889,7 +11894,7 @@ mod tests {
         assert_eq!(refused["error"], json!("ax_action_failed"), "{refused}");
         let detail = refused["detail"].as_str().unwrap_or_default();
         assert!(
-            detail.contains("AXCreated") && detail.contains("-25211"),
+            detail.contains("AXMenuOpened") && detail.contains("-25211"),
             "{detail}"
         );
         assert_eq!(app.walks(), walks, "nothing was read");
@@ -11911,6 +11916,42 @@ mod tests {
             (&polled["met"], &polled["looks"]),
             (&json!(false), &json!(4))
         );
+    }
+
+    // A wait on an announced kind whose application does not take a name it
+    // needs, busy or not posting it, is no refusal: it answers on the poll, in the
+    // looks the poll takes (four in 300 ms where the tick would take three).
+    #[test]
+    fn a_wait_whose_application_does_not_take_a_name_answers_on_the_poll() {
+        let gate = Gate::new("boot-1".to_string(), StepClock::new());
+        let app = controls_app();
+        let (mut worker, observation) = worker_listing(&gate, &app);
+        for code in [-25204, -25207] {
+            let script = Rc::new(std::cell::RefCell::new(ax::Announcing {
+                answers: vec![((ax::On::Application, "AXFocusedWindowChanged"), code)],
+                ..ax::Announcing::default()
+            }));
+            app.announces(&script);
+            let mut waiting = running("wait_for", None);
+            waiting.observation_id = Some(observation.id.clone());
+            waiting.until = Some(Box::new(
+                semantic::parse_until(
+                    &json!({"kind": "window_title", "contains": "Never", "timeout_ms": 300}),
+                    true,
+                )
+                .expect("a condition"),
+            ));
+
+            let polled = served(&waiting, &gate, &mut worker);
+
+            assert_eq!(polled["ok"], json!(true), "AXError {code}: {polled}");
+            assert_eq!(
+                (&polled["met"], &polled["looks"]),
+                (&json!(false), &json!(4)),
+                "AXError {code}"
+            );
+            assert_eq!(script.borrow().held, 0, "what was taken was removed");
+        }
     }
 
     // A met wait for something to appear lists what matched, with references in a
