@@ -3516,3 +3516,279 @@ Give the terminal Screen Recording back now if step 0 took it away.
   it. Step 1 finds out: the helper then binds nothing semantic, and says so.
 * **An application that hangs for longer than the accessibility timeout and then
   answers late.** Step 6 resumes it at once.
+
+# Live check — waits woken by accessibility notifications (M119, change 8)
+
+On macOS a condition wait now subscribes to the application's accessibility
+notifications for as long as it waits, looks 25 ms after one arrives, and otherwise
+looks every 250 ms where it used to look every 100 ms (PROTOCOL.md §5.1). The
+schedule is proved in scripted time (`semantic.rs`): a quiet five-second wait looks 21
+times where the poll looks 51, an announced change is read 25 ms after its
+announcement, a change nothing announces is still found by the 250 ms tick, a burst is
+one look, a storm never looks more often than the poll, the last look is at the
+deadline, and the watch is unsubscribed on every way out of a wait. The run loop half
+is proved without an accessibility call (`ax.rs`). What no test here can prove is what
+real applications post and what that buys in real time, CPU and wakeups. **Nothing
+has been measured yet: no number in this branch is a claim until this section has
+been run.**
+
+Expected outcome in one line: on one Mac against one fixture, with the builds
+alternated, the candidate answers an announced change sooner than the baseline (p50
+and p95), reads fewer times per wait, answers a change nothing announces within about
+250 ms where the baseline takes about 100 ms, and refuses a wait it cannot subscribe
+for where the baseline waits out its timeout.
+
+> **Nothing here sends input to an application.** Step 2 points a Safari tab at a page
+> through AppleScript, and step 5 stops Safari and takes a grant away. Agents never run
+> this section: run it yourself, at the machine.
+
+## 0. Preconditions
+
+* **Two release builds that differ only by this change**, from one checkout: the
+  baseline at `m119/semantic` (`89f5b40`) and the candidate at `m119/observer`.
+
+  ```sh
+  cd <checkout>/native/compux
+  git switch --detach 89f5b40 && cargo build --release && cp target/release/compux /tmp/compux-baseline
+  git switch m119/observer   && cargo build --release && cp target/release/compux /tmp/compux-candidate
+  ```
+
+  Sign both the same way, both with the release identity or both ad-hoc
+  (`codesign -s - -f <binary>`), never one of each: the signature decides what macOS
+  lets each do and what each costs to start.
+* **One Mac and one setup for every row:** on power, Low Power Mode off, the same
+  display and scale, nothing else busy (no build, no backup, no indexing), Safari the
+  only browser open, with one window and its tab on any page.
+* **Accessibility on the launching terminal**, and `COMPUX_DISCLAIMED=1`, as in every
+  section. The first AppleScript line asks once for leave to control Safari: allow it.
+* **The fixture page.** It changes once, at the moment its URL names: its title becomes
+  `Ready`, its `Go` button turns enabled, and a `Ready` button appears. Because the
+  moment is in the URL, the time from the change to the answer is read on one clock,
+  and nothing has to be read out of the page.
+
+  ```sh
+  cat > /tmp/compux-wait.html <<'EOF'
+  <!doctype html><title>Waiting</title>
+  <button id=go disabled>Go</button>
+  <script>
+  const at = Number(new URLSearchParams(location.search).get('at'));
+  setTimeout(() => {
+    document.title = 'Ready';
+    go.disabled = false;
+    document.body.insertAdjacentHTML('beforeend', '<button>Ready</button>');
+  }, Math.max(0, at - Date.now()));
+  </script>
+  EOF
+  ```
+
+* **The bench script.** It keeps one sidecar of each build for the whole run, swaps
+  which build goes first every round, and for each wait points Safari's tab at the page
+  with the change 1.5 to 1.8 s ahead (the spread keeps the change off any one phase of
+  either schedule), sends the wait half a second later, and stamps the reply as it
+  arrives. Each build's first wait is reported apart, as cold. A wait answered before
+  its change (the page had not loaded, and the last page still read `Ready`), or not
+  met at all, is counted as invalid and left out, never averaged in. Safari must stay
+  in front: touch nothing while it runs.
+
+```sh
+cat > /tmp/waitbench.py <<'PYEOF'
+import json, os, random, statistics, subprocess, sys, time
+
+BUILDS = {"baseline": sys.argv[1], "candidate": sys.argv[2]}
+KIND = sys.argv[3]
+ROUNDS = int(sys.argv[4]) if len(sys.argv) > 4 else 40
+PAGE = "file:///tmp/compux-wait.html?at=%d"
+
+def now_ms():
+    return time.time() * 1000
+
+def safari(script):
+    subprocess.run(["osascript", "-e", 'tell application "Safari" to ' + script], check=True)
+
+class Sidecar:
+    def __init__(self, path):
+        self.side = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     env=os.environ.copy(), text=True, bufsize=1)
+        self.seq, self.envelope = 0, {}
+        hello = self.call({"action": "hello", "protocol_version": 13})
+        assert hello.get("protocol_version") == 13, hello
+        self.envelope = {"sidecar_generation": hello["sidecar_generation"],
+                         "session_generation": 1, "authorization_generation": 1}
+
+    def send(self, body):
+        self.seq += 1
+        frame = {"type": "request", "request_id": "r%d" % self.seq, "deadline_ms": 30000}
+        frame.update(self.envelope)
+        frame.update(body)
+        self.side.stdin.write(json.dumps(frame) + "\n")
+        self.side.stdin.flush()
+
+    def recv(self):
+        return json.loads(self.side.stdout.readline())
+
+    def call(self, body):
+        self.send(body)
+        return self.recv()
+
+def condition(sidecar):
+    if KIND == "title":
+        return {"kind": "window_title", "contains": "Ready"}, {}
+    if KIND == "appears":
+        return {"kind": "appears", "role": "button", "name": "Ready"}, {}
+    listed = sidecar.call({"action": "elements", "query": {"role": "button", "name": "Go"}})
+    named = {"observation_id": listed["observation_id"]}
+    return {"kind": "enabled", "element_ref": listed["elements"][0]["element_ref"]}, named
+
+def one(sidecar):
+    at = int(now_ms() + random.uniform(1500, 1800))
+    safari('set URL of front document to "%s"' % (PAGE % at))
+    time.sleep(0.5)
+    until, named = condition(sidecar)
+    reply = sidecar.call({"action": "wait_for", "until": dict(until, timeout_ms=5000), **named})
+    return now_ms() - at, reply
+
+def report(name, rows):
+    valid = [row for row in rows if row[0] >= 0 and row[1].get("met")]
+    late = sorted(row[0] for row in valid)
+    looks = [row[1]["looks"] for row in valid]
+    if len(late) < 2:
+        print("%-9s too few valid waits: %d of %d" % (name, len(valid), len(rows)))
+        return
+    p95 = statistics.quantiles(late, n=20)[-1]
+    print("%-9s n=%d invalid=%d  change-to-answer p50=%.0f p95=%.0f max=%.0f ms  looks mean=%.1f"
+          % (name, len(valid), len(rows) - len(valid), statistics.median(late), p95,
+             late[-1], statistics.mean(looks)))
+
+def quiet(sidecar):
+    pid = str(sidecar.side.pid)
+    cpu = lambda: subprocess.run(["ps", "-o", "time=", "-p", pid], capture_output=True, text=True).stdout.strip()
+    before = cpu()
+    sidecar.send({"action": "wait_for",
+                  "until": {"kind": "window_title", "contains": "never-shown", "timeout_ms": 25000}})
+    top = subprocess.run(["top", "-l", "5", "-s", "5", "-pid", pid, "-stats", "pid,cpu,idlew,power"],
+                         capture_output=True, text=True).stdout
+    reply = sidecar.recv()
+    print("   looks=%s waited_ms=%s cpu %s -> %s" % (reply.get("looks"), reply.get("waited_ms"), before, cpu()))
+    print("   top (read the last four samples):")
+    print("\n".join("     " + line for line in top.splitlines() if line.strip().startswith(pid)))
+
+safari("activate")
+sides = {name: Sidecar(path) for name, path in BUILDS.items()}
+order = list(BUILDS)
+if KIND == "quiet":
+    for _ in range(3):
+        for name in order:
+            print(name)
+            quiet(sides[name])
+        order.reverse()
+    sys.exit(0)
+if KIND == "refused":
+    safari('set URL of front document to "%s"' % (PAGE % (now_ms() + 3_600_000)))
+    time.sleep(0.5)
+    named = {name: side.call({"action": "elements"})["observation_id"] for name, side in sides.items()}
+    input("Listed. Now withdraw the grant or stop Safari, then press return within 25 s: ")
+    for name, side in sides.items():
+        started = now_ms()
+        reply = side.call({"action": "wait_for", "observation_id": named[name],
+                           "until": {"kind": "window_title", "contains": "never-shown", "timeout_ms": 3000}})
+        print("%-9s after %.0f ms: %s" % (name, now_ms() - started, json.dumps(reply)))
+    sys.exit(0)
+rows = {name: [] for name in BUILDS}
+cold = {}
+for _ in range(ROUNDS + 1):
+    for name in order:
+        row = one(sides[name])
+        if name in cold:
+            rows[name].append(row)
+        else:
+            cold[name] = row
+    order.reverse()
+for name in BUILDS:
+    print("%-9s cold: change-to-answer %.0f ms, %s" % (name, cold[name][0], json.dumps(cold[name][1])))
+    report(name, rows[name])
+PYEOF
+```
+
+## 1. The handshake (10 seconds, fails fastest)
+
+```sh
+COMPUX_DISCLAIMED=1 python3 /tmp/waitbench.py /tmp/compux-baseline /tmp/compux-candidate title 1
+```
+
+It must run to its report: both builds said `"protocol_version": 13` (the script
+asserts it), because this change moves no wire. A refusal on the first wait means the
+terminal has no Accessibility grant, and nothing below is worth running until it does.
+
+## 2. An announced change (no input; Safari navigates)
+
+```sh
+COMPUX_DISCLAIMED=1 python3 /tmp/waitbench.py /tmp/compux-baseline /tmp/compux-candidate title 40
+COMPUX_DISCLAIMED=1 python3 /tmp/waitbench.py /tmp/compux-baseline /tmp/compux-candidate appears 40
+```
+
+Write down, for each kind and build: n, invalid, p50, p95, max and looks per wait, and
+the cold row. Expected: the candidate's p50 and p95 below the baseline's, and fewer
+looks. A candidate that is no faster on `title` means Safari did not announce the
+retitle to the subscription, and its waits ran on the tick: write that down, because
+it is what this step exists to find out. Run the pair twice more, an hour apart; a
+difference that does not hold across the three runs is not one.
+
+## 3. A change nothing announces (no input; Safari navigates)
+
+```sh
+COMPUX_DISCLAIMED=1 python3 /tmp/waitbench.py /tmp/compux-baseline /tmp/compux-candidate enabled 40
+```
+
+Being enabled has no notification of its own, so this is the price of the tick.
+Expected: the candidate's max near 250 ms plus a look, the baseline's near 100 ms plus
+a look. Write both down beside step 2's numbers: this row against those is what
+decides whether the tick stays at 250 ms. If Safari announced the change anyway (the
+candidate's p95 well under 250 ms), say so.
+
+## 4. A quiet wait: reads, CPU and wakeups (no input)
+
+```sh
+COMPUX_DISCLAIMED=1 python3 /tmp/waitbench.py /tmp/compux-baseline /tmp/compux-candidate quiet
+```
+
+Each build waits 25 s, three times, alternated, for a title that never comes, while
+`top` samples the helper. Write down `looks`, the CPU time it used across the wait
+(`cpu a -> b`) and, from the last four `top` samples, `IDLEW` (idle wakeups per sample)
+and `POWER`. Expected: 251 looks against 101 when Safari posts nothing while it sits
+there, and less CPU for the candidate. Expect the idle wakeups to be close: both
+builds park in 25 ms slices so that a pause is heard at once, and those slices, not
+the looks, are most of the wakeups. If the candidate's looks are well above 101, Safari
+was posting notifications while idle: write down how many.
+
+## 5. A wait that cannot subscribe (no input)
+
+```sh
+COMPUX_DISCLAIMED=1 python3 /tmp/waitbench.py /tmp/compux-baseline /tmp/compux-candidate refused
+```
+
+Run it twice. Each time the script lists Safari with both builds and stops:
+
+* **First run:** turn the launching terminal off in System Settings, Privacy &
+  Security, Accessibility, then press return. The candidate must answer at once,
+  `ok: false`, `ax_action_failed`, the detail naming the AXError (expected `-25211`)
+  and the notification, when it was a subscription that was refused. Write down what the baseline answers in its 3 s. Turn the
+  terminal back on.
+* **Second run:** in another terminal `kill -STOP $(pgrep -x Safari)`, press return,
+  and once both have answered `kill -CONT $(pgrep -x Safari)`. The candidate must
+  answer `ax_timed_out` after about 250 ms, the detail naming a notification and
+  AXError `-25204`. Write down what the baseline answers and after how long.
+
+A candidate that answers either case `ok: true` has quietly waited without its
+watch, which this change exists never to do: that is a failure of the check.
+
+## 6. What this check still cannot prove
+
+* **Every application and toolkit.** Safari is one. Which notifications an
+  application posts, and for which changes, is its own; until a toolkit has rows from
+  steps 2 and 3 its waits are only known to be correct, not known to be faster.
+* **That nothing is left subscribed.** No outside tool here can see an observer's
+  registrations in another application. The unit tests prove the unsubscription on
+  every way out of a wait; this check only shows that the waits end.
+* **Stop.** A pause during a wait is heard within one 25 ms slice, as it was; the
+  unit tests prove it in scripted time, and the existing pause checks above cover it
+  live.
