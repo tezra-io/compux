@@ -127,6 +127,10 @@ pub struct Observation {
     /// with its observation — evicted, expired, cleared by a `release` control, or
     /// gone with the helper.
     pub elements: Option<Rc<Elements>>,
+    /// The `target_id` of the semantic binding this listing was made under. Only a
+    /// request that names that binding may use it (PROTOCOL.md §10.2): one that
+    /// names none would act at the display, with the person's own pointer.
+    pub semantic_target_id: Option<String>,
 }
 
 /// Why an observation cannot be used. Each is its own sentence to the model and
@@ -210,6 +214,7 @@ pub struct Minting {
     pub sent: (u32, u32),
     pub elements: Option<Rc<Elements>>,
     pub view_hash: Option<ViewHash>,
+    pub semantic_target_id: Option<String>,
 }
 
 impl Observations {
@@ -254,6 +259,7 @@ impl Observations {
             frame_seq,
             elements: minting.elements,
             view_hash: minting.view_hash,
+            semantic_target_id: minting.semantic_target_id,
         };
 
         self.entries.push(observation.clone());
@@ -419,6 +425,7 @@ mod tests {
             sent: (1366, 887),
             elements,
             view_hash: None,
+            semantic_target_id: None,
         })
     }
 

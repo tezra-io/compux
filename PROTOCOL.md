@@ -1142,7 +1142,7 @@ nothing it proves with a picture:
 
 | Request | `semantic` | `visual` |
 |---|---|---|
-| `elements` without a `region`, `wait_for`, the verbs on a reference (§4), `type` with `element_ref`, checks `none` and `semantic` (with `until` or without) | yes; `elements` rows carry no `bounds`, `x` or `y`, and no control is left out for having no point | yes |
+| `elements` without a `region`, `wait_for`, the verbs on a reference (§4), `type` with `element_ref`, checks `none` and `semantic` (with `until` or without) | yes; no row it lists carries `bounds`, `x` or `y`, whatever `observation_id` the request names, and no control is left out for having no point | yes |
 | `screenshot`, `wait_for_change`, the clicks, `mouse_move`, `left_click_drag`, `scroll` (at a point or by `element_ref`), `key`, `paste`, `type` without `element_ref`, `inspect`, an `image` check, an `elements` `region` | `visual_binding_required`, nothing captured or sent | yes |
 
 A request on a semantic binding is never served by starting a capture and never moves the pointer in place of a
@@ -1159,7 +1159,11 @@ verb: the refusal names what needed a picture, and says to work by control or se
 
 `mode` is `unknown_field` on every action but `select_target` and `windows`: a request on a bound window is held to
 the mode it was bound in, and naming one there would read as a switch that does not happen. A semantic binding holds
-only the requests that name it: one with no `target_id` is the display-level path, as before, whatever is bound.
+only the requests that name it: one with no `target_id` is the display-level path, as before, whatever is bound. What
+was listed under a semantic binding is that binding's alone: the listing, named as an `observation_id`, and every
+reference in it serve only a request naming the same `target_id`. A request naming none would reach those controls
+at the display, with the person's pointer, and one naming the window bound again was never shown them, so either is
+`stale_element`, nothing sent. Listings made at the display or under a visual binding are used as before.
 
 **Listing for a semantic binding.** `windows` takes `mode` too. Without it, or with `"visual"`, it is the listing
 protocol 11 had, rows with a `region` on one display and an observation. With `"semantic"` it lists from the window

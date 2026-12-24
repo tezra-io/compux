@@ -1037,7 +1037,7 @@ fn still_accessible(
 }
 
 /// The target a request names: this helper's one binding, under that id.
-fn named_target<'a>(target: Option<&'a Target>, named: &str) -> Result<&'a Target, Failure> {
+pub fn named_target<'a>(target: Option<&'a Target>, named: &str) -> Result<&'a Target, Failure> {
     let target = target.ok_or_else(|| {
         Failure::new(
             "target_unavailable",
@@ -1605,6 +1605,7 @@ mod tests {
             frame_seq: Some(1),
             view_hash: None,
             elements: None,
+            semantic_target_id: None,
         }
     }
 
