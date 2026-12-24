@@ -3518,22 +3518,28 @@ Give the terminal Screen Recording back now if step 0 took it away.
 
 # Live check — waits woken by accessibility notifications (M119, change 8)
 
-On macOS a wait on `value`, `window_title` or `menu_open` now subscribes, for as long as
-it waits, to the notifications that announce its kind's changes and nothing else:
+On macOS a wait on `value`, `window_title` or `menu_open` now looks once first, and only
+when that look does not find its condition holding does it subscribe, for as long as it
+waits, to the notifications that announce its kind's changes and nothing else:
 `AXValueChanged` on the control and on the application for `value`; `AXTitleChanged`,
 `AXFocusedWindowChanged`, `AXMainWindowChanged` and `AXWindowCreated` for
-`window_title`; `AXMenuOpened` for `menu_open` (PROTOCOL.md §5.1). Only when the
-application took every one of them does the wait look every 250 ms where it used to look
-every 100 ms, and a notification brings the next look forward: to 100 ms after the last
-look began when it comes before then, where the poll would have looked anyway, else to 25
-ms after it. A name the application does not take puts the wait back on the 100 ms poll
-and writes one line on stderr; a broken system refuses the wait. Every other kind
-subscribes to nothing and looks every 100 ms, as before. The watch changes when a wait
-looks, never what it answers.
+`window_title`; `AXMenuOpened` for `menu_open` (PROTOCOL.md §5.1). Its second look comes
+100 ms after the first, as the poll's would. After that, only when the application took
+every name does the wait look every 250 ms where it used to look every 100 ms, and a
+notification brings the next look forward: to 100 ms after the last look began when it
+comes before then, where the poll would have looked anyway, else to 25 ms after it. The
+look after one a notification brought comes 100 ms later, not at the tick, and earns no
+such follow-up itself. A name the application does not take puts the wait back on the
+100 ms poll and writes one line on stderr; a broken system refuses the wait after its
+first look. Every other kind subscribes to nothing and looks every 100 ms, as before.
+The watch changes when a wait looks, never what it answers.
 
 The schedule is proved in scripted time (`semantic.rs`, `ax.rs`, `main.rs`): a quiet
-five-second wait looks 21 times where the poll looks 51; a notification before the poll's
-mark is read at the mark and one after it 25 ms later; a name not taken, a busy or
+five-second wait looks 22 times where the poll looks 51; a wait whose condition already
+holds looks once and subscribes to nothing; a change made while the wait subscribes is
+read at the poll's mark; a notification before the poll's mark is read at the mark and
+one after it 25 ms later, and what becomes readable a moment after its notification is
+read 100 ms after the look that notification brought; a name not taken, a busy or
 missing control, a wait with no time left and a pause while subscribing all leave the
 wait on the poll or end it, with every name taken removed; a park refused mid-wait
 refuses the wait. What no test here can prove is what real applications post, and what
@@ -3549,17 +3555,22 @@ read 25 ms after its notification: p50 about 25 ms, p95 about 88 ms, plus one lo
 the notification's own delivery. So the gain to look for is about 25 ms at p50 and
 little at p95. A candidate row near 125 ms at p50 and 240 ms at p95 is a wait whose
 application took the names and never posted: it waited the tick, and is slower than the
-baseline. A quiet five seconds costs 51 looks on the poll against 21; on `window_title`
-153 messages against 71, and on `value` 255 against 109.
+baseline. A wait whose condition already holds costs both builds one look. A quiet five
+seconds costs 51 looks on the poll against 22, and a quiet 25 seconds 251 against 102;
+on `window_title` that is 153 messages against 74 (753 against 314 over 25 s), and on
+`value` 255 against 114 (1255 against 514). An idle wake-up, a notification for a change
+the wait does not read, costs the candidate two looks: the one it brings and the one
+100 ms after it.
 
 Expected outcome in one line: on one Mac, with the builds alternated, the candidate
 answers `window_title` and `value` changes on TextEdit, Safari and Chrome sooner at p50
-than the baseline and never later, with fewer looks, messages and application CPU on a
-quiet wait, answers a Stop, a quit and a busy application within the baseline's time
+than the baseline and never later, answers a condition that already holds as soon as
+the baseline does, takes fewer looks, messages and application CPU on a quiet wait,
+answers a Stop, a quit and a stopped or busy application within the baseline's time
 plus at most 100 ms, and refuses only where the system is broken.
 
 > **Nothing here sends a key or a pointer event.** The bench presses a menu through
-> accessibility (`/tmp/menupress`), sets TextEdit's text and opens files in it through
+> accessibility (`/tmp/menupress`), sets TextEdit's text and its window's title through
 > AppleScript, points a browser tab at a page, stops TextEdit and Safari for moments,
 > quits Safari, and asks you to take a grant away. Agents never run this section: run it
 > yourself, at the machine.
@@ -3567,26 +3578,35 @@ plus at most 100 ms, and refuses only where the system is broken.
 ## 0. Preconditions
 
 * **Two release builds that differ only by this change**, from one checkout: the
-  baseline at `m119/semantic` (`89f5b40`), which polls, and the candidate at the tip of
-  `m119/observer`. Not `23b8ff4^`: that commit already watches.
+  baseline at the commit `m119/observer` branches from, which polls, and the candidate
+  at the tip of `m119/observer`.
 
   ```sh
   cd <checkout>/native/compux
-  git switch --detach 89f5b40 && cargo build --release && cp target/release/compux /tmp/compux-baseline
-  git switch m119/observer   && cargo build --release && cp target/release/compux /tmp/compux-candidate
+  git switch --detach "$(git merge-base m119/semantic m119/observer)" \
+    && cargo build --release && cp target/release/compux /tmp/compux-baseline
+  git switch m119/observer && cargo build --release && cp target/release/compux /tmp/compux-candidate
   ```
+
+  The baseline is the release candidate: `m119/semantic` as it would ship without this
+  change. It is also the binary the section above (one window, bound semantic) runs on;
+  run that section's steps on this same `/tmp/compux-baseline`, in the same sitting, so
+  the build measured here as the baseline is the one that check passed.
 
   Sign both the same way, both with the release identity or both ad-hoc
   (`codesign -s - -f <binary>`), never one of each: the signature decides what macOS
   lets each do and what each costs to start.
 * **One Mac and one setup for every row:** on power, Low Power Mode off, the same
   display and scale, nothing else busy (no build, no backup, no indexing). Open
-  TextEdit with one untitled document, Safari with one window and one tab, and Google
-  Chrome with one window and one tab; close every other app that draws web content
-  (Mail, Messages, other Chromium apps), because the CPU rows count every WebKit web
-  content process and every Chrome renderer. Chrome is the Chromium row and is
-  installed on this Mac; on another Mac install Google Chrome, or change `APPS` and
-  `HELPERS` at the top of the bench for another Chromium app.
+  TextEdit with exactly one untitled document, never saved and empty, Safari with one
+  window and one tab, and Google Chrome with one window and one tab; close every other
+  app that draws web content (Mail, Messages, other Chromium apps), because the CPU rows
+  count every WebKit web content process and every Chrome renderer. Chrome is the
+  Chromium row and is installed on this Mac; on another Mac install Google Chrome, or
+  change `APPS` and `HELPERS` at the top of the bench for another Chromium app. The bench
+  writes into TextEdit's document and retitles its window, so it stops before anything
+  else unless TextEdit holds exactly one document, never saved, whose text is empty or a
+  `Ready-` tag a bench run left.
 * **Accessibility on the launching terminal**, and `COMPUX_DISCLAIMED=1`, as in every
   section. The first AppleScript line for each app asks once for leave to control it:
   allow TextEdit, Safari and Google Chrome.
@@ -3667,43 +3687,54 @@ xcrun swiftc -O -o /tmp/menupress /tmp/menupress.swift
 
 * **The bench script.** It keeps one sidecar of each build for a whole step, swaps which
   build goes first every round, and reports each build's first wait apart, as cold. For
-  a browser row it points the tab at the page with the change 1.5 to 1.8 s ahead and
+  a browser row it points the tab at the page with the change 1.5 to 2 s ahead and
   sends the wait 0.6 s after; for a TextEdit row and every `menu_open` row it sends the
-  wait, then 0.3 to 0.55 s later makes the change itself and stamps it. The spread keeps
-  the change off any one phase of either schedule. Touch nothing while it runs.
+  wait, then 0.3 to 0.8 s later makes the change itself and stamps it. The 500 ms spread
+  covers two of the candidate's ticks, so no phase of either schedule is favoured. A
+  TextEdit `window_title` row retitles TextEdit's one window (`name of window 1`, which
+  TextEdit's scripting dictionary marks writable), so it measures `AXTitleChanged` on
+  the window the wait reads, as the browser rows do. Touch nothing while it runs.
 
-  A wait is **invalid**, counted and left out, never averaged in, when it was sent at
-  or after its change, when the change took more than 50 ms to make (its moment is not
-  known), when it was not met, or when it was answered before its change.
+  A wait is **invalid**, counted and left out, never averaged in, when it was refused,
+  when it was sent at or after its change, when the change took more than 50 ms to make
+  (its moment is not known), when it was not met, or when it was answered before its
+  change. A refused wait is printed as `refused: <error>: <detail>`, never as not met,
+  and on a healthy system the bench marks it `FINDING`: write it down, with its detail.
 
   **Names taken** are read from the candidate's stderr: it writes one line whenever a
   wait on an announced kind ends up on the poll (`… not taken (AXError …)` or `no time
-  left to subscribe …`), so a wait with no such line took every name. The report gives
-  the candidate's announced and poll waits apart, with the line that put each poll wait
-  there, so a wait on the poll never counts as announced.
+  left to subscribe …`), so a wait with no such line took every name, unless its first
+  look answered it, in which case it subscribed to nothing (`unsubscribed`). The report
+  gives the candidate's announced, unsubscribed and poll waits apart, with the line that
+  put each poll wait there, so a wait on the poll never counts as announced.
 
   **Messages per wait** are derived, because a `wait_for` reply carries `looks` and
   `waited_ms` but no message count. A look on a wait with no target costs 5 messages on
   `value` (the control's facts, then its value) and 3 on `window_title` (the focused
-  window, then its facts); subscribing costs 2 per name when every name was taken (an
-  add and a removal: 4 on `value`, 8 on `window_title`), 2k + 1 when the name at
-  position k (from 0) was not taken, and 2k when time ran out before it. That is exact
-  for those two kinds, except for a removal a busy application did not answer within its
-  budget (stderr says so). It cannot be done honestly for `menu_open`: a look walks the
-  menus that are open, so its cost depends on the menu, and those rows print `n/a`. An
-  exact count for every kind would need an `ax_messages` field on the `wait_for` reply,
-  as `elements` carries; this change adds no wire, so that is left as an option.
+  window, then its facts); subscribing costs nothing when the first look answered the
+  wait, 2 per name when every name was taken (an add and a removal: 4 on `value`, 8 on
+  `window_title`), 2k + 1 when the name at position k (from 0) was not taken, and 2k when
+  time ran out before it. That is exact for those two kinds, except for a removal a busy
+  or stopped application did not answer within its budget (stderr says so). It cannot be
+  done honestly for `menu_open`: a look walks the menus that are open, so its cost
+  depends on the menu, and those rows print `n/a`. An exact count for every kind would
+  need an `ax_messages` field on the `wait_for` reply, as `elements` carries; this change
+  adds no wire, so that is left as an option.
+
+  **A listing lasts 30 s** (`ttl_ms`). The steps whose waits name a listing of Safari
+  (5 and 7) send every such wait within that; a wait answered `expired_observation` was
+  sent too late, which is the bench's timing and not a finding: run the step again.
 
 ```sh
 cat > /tmp/waitbench.py <<'PYEOF'
-import json, os, queue, random, re, signal, statistics, subprocess, sys, threading, time
+import contextlib, json, math, os, queue, random, re, signal, statistics, subprocess, sys, threading, time
 
 BUILDS = {"baseline": sys.argv[1], "candidate": sys.argv[2]}
 STEP = sys.argv[3]
 ARGS = sys.argv[4:]
 APPS = {"textedit": "TextEdit", "safari": "Safari", "chrome": "Google Chrome"}
 PAGE = "file:///tmp/compux-wait.html?at=%d&tag=%s"
-READY = "/tmp/compux-ready"
+FIELD = {"role": "textfield", "name": "compux-field"}
 HELPERS = {"textedit": (), "safari": ("com.apple.WebKit.WebContent",),
            "chrome": ("Google Chrome Helper (Renderer)",)}
 MENU = "View"
@@ -3720,7 +3751,23 @@ NEEDS = {
 PER_LOOK = {"value": 5, "title": 3, "menu": None}
 NOT_TAKEN = re.compile(r"compux: wait: pid \d+: (\S+) on the (\w+) not taken \(AXError (-?\d+)\)")
 NO_TIME = re.compile(r"compux: wait: pid \d+: no time left to subscribe to (\S+) on the (\w+)")
-COUNTER = iter(range(1, 1_000_000))
+# Tags are this run's own, so a title or a text an earlier run left behind never
+# meets a wait of this one.
+TAG = "Ready-%x-%%04d" % int(time.time())
+TAG_SHAPE = re.compile(r"^Ready-[0-9a-f]+-\d{4}$")
+COUNTER = iter(range(1, 10_000))
+# A change that took longer than this to make has no known moment.
+CHANGE_MS = 50
+
+
+def leave(number, _frame):
+    """SIGTERM and SIGHUP leave through every `finally`, as Ctrl-C does, so an
+    application the bench stopped is always let run again."""
+    sys.exit(128 + number)
+
+
+signal.signal(signal.SIGTERM, leave)
+signal.signal(signal.SIGHUP, leave)
 
 
 def now_ms():
@@ -3736,6 +3783,18 @@ def pid_of(app):
     pids = subprocess.run(["pgrep", "-x", APPS[app]], capture_output=True, text=True).stdout.split()
     assert len(pids) == 1, (app, pids)
     return int(pids[0])
+
+
+@contextlib.contextmanager
+def stopped(app):
+    """The application stopped for the block and let run again on every way out
+    of it: an error, Ctrl-C, SIGTERM or SIGHUP."""
+    target = pid_of(app)
+    os.kill(target, signal.SIGSTOP)
+    try:
+        yield
+    finally:
+        os.kill(target, signal.SIGCONT)
 
 
 def seconds(text):
@@ -3825,10 +3884,22 @@ class Sidecar:
         return out
 
 
-def schedule(lines, kind):
-    """`announced`, or `poll` and why: the candidate writes a line whenever an
-    announced kind's wait ends up on the poll, so a wait with no line took every
-    name. Also how many registrations it took and whether one add was refused."""
+def outcome(reply):
+    """What a wait answered. A refusal is said with its error and detail, never
+    read as not met."""
+    if reply.get("ok") is False:
+        return "refused: %s: %s" % (reply.get("error"), reply.get("detail"))
+    return "met" if reply.get("met") else "not met"
+
+
+def schedule(lines, kind, looks):
+    """`announced`, `unsubscribed`, or `poll` and why. A wait answered by its
+    first look subscribes to nothing; the candidate writes a line whenever an
+    announced kind's wait ends up on the poll, so any other wait with no line
+    took every name. Also how many registrations it took and whether one add
+    was refused."""
+    if looks <= 1:
+        return "unsubscribed", 0, 0
     for line in lines:
         for pattern, refused in ((NOT_TAKEN, 1), (NO_TIME, 0)):
             match = pattern.search(line)
@@ -3844,16 +3915,24 @@ def messages(build, kind, looks, lines):
     reads = looks * PER_LOOK[kind]
     if build == "baseline":
         return reads
-    _, taken, refused = schedule(lines, kind)
+    _, taken, refused = schedule(lines, kind, looks)
     return reads + 2 * taken + refused
 
 
 def ready(app):
+    """Brings the application to the front. TextEdit must hold exactly one
+    document, never saved, whose text is empty or a tag a bench run wrote: the
+    bench writes into that document, and must never write into another."""
+    osa('tell application "%s" to activate' % APPS[app])
     if app == "textedit":
-        osa('tell application "TextEdit" to activate')
         osa('tell application "TextEdit" to if (count of documents) = 0 then make new document')
-    else:
-        osa('tell application "%s" to activate' % APPS[app])
+        held = json.loads(osa('JSON.stringify(Application("TextEdit").documents().map('
+                              'd => [d.path(), d.text()]))', js=True))
+        alone = len(held) == 1 and held[0][0] is None
+        if not (alone and (held[0][1] == "" or TAG_SHAPE.match(held[0][1]))):
+            sys.exit("TextEdit holds %d document(s): it must hold one, never saved, empty or "
+                     "holding only a Ready- tag. Close or empty the rest, then run again."
+                     % len(held))
     time.sleep(1.0)
 
 
@@ -3873,12 +3952,25 @@ def listing(side, query):
     return {"observation_id": listed["observation_id"]}, found[0]["element_ref"]
 
 
+def safari_listed(sides):
+    """Each sidecar lists Safari's page while Safari is in front, so a wait that
+    names that listing reads Safari wherever focus goes after. A listing lasts
+    30 s (`ttl_ms`): every wait that names it must be sent within that."""
+    named = {}
+    for name, side in sides.items():
+        listed = listing(side, FIELD)
+        if listed is None:
+            sys.exit("%s did not list the page's one field: is Safari showing the page?" % name)
+        named[name] = listed[0]
+    return named
+
+
 def condition(side, app, kind, tag):
     if kind == "title":
         return {"kind": "window_title", "contains": tag}, {}
     if kind == "menu":
         return {"kind": "menu_open"}, {}
-    query = {"role": "textarea"} if app == "textedit" else {"role": "textfield", "name": "compux-field"}
+    query = {"role": "textarea"} if app == "textedit" else FIELD
     listed = listing(side, query)
     if listed is None:
         return None, None
@@ -3887,39 +3979,54 @@ def condition(side, app, kind, tag):
 
 
 def drive(app, kind, tag):
-    """Makes the change now, from the bench: (when it began, when it was done)."""
+    """Makes the change now, from the bench: (when it began, when it was done).
+    A TextEdit title is a retitle of its one window, which its scripting
+    dictionary marks writable (NSCoreSuite: a window's name has no ReadOnly)."""
     if kind == "menu":
         pressed, _code = subprocess.run(["/tmp/menupress", "open", str(pid_of(app)), MENU],
                                         capture_output=True, text=True).stdout.split()
         return float(pressed), float(pressed)
-    change = ('te.documents[0].text = "%s"' % tag if kind == "value"
-              else 'te.open(Path("%s/%s.txt"))' % (READY, tag))
+    change = {"value": 'te.documents[0].text = "%s"' % tag,
+              "title": 'te.windows[0].name = "%s"' % tag}[kind]
     stamps = osa('const te = Application("TextEdit"); const t0 = Date.now(); %s; '
                  '`${t0} ${Date.now()}`' % change, js=True)
     t0, t1 = stamps.split()
     return float(t0), float(t1)
 
 
-def undo(app, kind, tag):
+def undo(app, kind):
     if kind == "menu":
         subprocess.run(["/tmp/menupress", "close", str(pid_of(app)), MENU], capture_output=True)
         time.sleep(0.3)
-    if app == "textedit" and kind == "title":
-        osa('Application("TextEdit").documents.byName("%s.txt").close({saving: "no"})' % tag,
-            js=True)
-        time.sleep(0.3)
+
+
+def judged(build, kind, sent, change, answered, reply, lines):
+    looks = reply.get("looks", 0)
+    why = None
+    if reply.get("ok") is False:
+        why = outcome(reply)
+    elif sent >= change[0]:
+        why = "sent after its change"
+    elif change[1] - change[0] > CHANGE_MS:
+        why = "change moment uncertain"
+    elif not reply.get("met"):
+        why = "not met"
+    elif answered < change[0]:
+        why = "answered before its change"
+    return {"invalid": why, "late": answered - change[0], "looks": looks, "lines": lines,
+            "schedule": schedule(lines, kind, looks)[0] if build == "candidate" else "poll",
+            "messages": messages(build, kind, looks, lines), "reply": reply}
 
 
 def one(build, side, app, kind):
-    tag = "Ready-%04d" % next(COUNTER)
+    """The wait first, then the change, at a moment spread over 500 ms: two of
+    the candidate's ticks, so no phase of either schedule is favoured."""
+    tag = TAG % next(COUNTER)
     paged = app != "textedit" and kind != "menu"
     if paged:
-        at = int(now_ms() + random.uniform(1500, 1800))
+        at = int(now_ms() + random.uniform(1500, 2000))
         navigate(app, at, tag)
         time.sleep(0.6)
-    if app == "textedit" and kind == "title":
-        os.makedirs(READY, exist_ok=True)
-        open("%s/%s.txt" % (READY, tag), "w").close()
     until, named = condition(side, app, kind, tag)
     if until is None:
         return {"invalid": "the field was not listed once"}
@@ -3927,57 +4034,76 @@ def one(build, side, app, kind):
     if paged:
         change = (at, at)
     else:
-        time.sleep(random.uniform(0.3, 0.55))
+        time.sleep(random.uniform(0.3, 0.8))
         change = drive(app, kind, tag)
     answered, reply = side.recv()
     lines = side.stderr()
-    if not paged:
-        undo(app, kind, tag)
-    why = None
-    if sent >= change[0]:
-        why = "sent after its change"
-    elif change[1] - change[0] > 50:
-        why = "change moment uncertain"
-    elif not reply.get("met"):
-        why = "not met"
-    elif answered < change[0]:
-        why = "answered before its change"
+    undo(app, kind)
+    return judged(build, kind, sent, change, answered, reply, lines)
+
+
+def held_one(build, side, app, kind):
+    """The change first, then the wait: its first look answers it, and the
+    candidate subscribes to nothing."""
+    tag = TAG % next(COUNTER)
+    if app != "textedit" and kind != "menu":
+        navigate(app, int(now_ms()), tag)
+        time.sleep(1.0)
+    else:
+        drive(app, kind, tag)
+        time.sleep(0.3)
+    until, named = condition(side, app, kind, tag)
+    if until is None:
+        return {"invalid": "the field was not listed once"}
+    sent = side.send({"action": "wait_for", "until": dict(until, timeout_ms=5000), **named})
+    answered, reply = side.recv()
+    lines = side.stderr()
+    undo(app, kind)
     looks = reply.get("looks", 0)
-    return {"invalid": why, "late": answered - change[0], "looks": looks, "lines": lines,
-            "schedule": schedule(lines, kind)[0] if build == "candidate" else "poll",
+    why = None
+    if reply.get("ok") is False or not reply.get("met"):
+        why = outcome(reply)
+    elif looks != 1:
+        why = "not held at its first look"
+    return {"invalid": why, "late": answered - sent, "looks": looks, "lines": lines,
+            "schedule": schedule(lines, kind, looks)[0] if build == "candidate" else "poll",
             "messages": messages(build, kind, looks, lines), "reply": reply}
 
 
-def stats(label, rows):
+def stats(label, rows, what):
     late = sorted(row["late"] for row in rows)
     counted = [row["messages"] for row in rows if row["messages"] is not None]
     p95 = statistics.quantiles(late, n=20, method="inclusive")[-1] if len(late) > 1 else late[0]
-    print("%-9s %-10s n=%d  change-to-answer p50=%.0f p95=%.0f max=%.0f ms  looks=%.1f  "
-          "messages/wait=%s" % ("", label, len(rows), statistics.median(late), p95, late[-1],
-                                statistics.mean(row["looks"] for row in rows),
-                                "%.1f" % statistics.mean(counted) if counted else "n/a"))
+    print("%-9s %-12s n=%d  %s p50=%.0f p95=%.0f max=%.0f ms  looks=%.1f  messages/wait=%s"
+          % ("", label, len(rows), what, statistics.median(late), p95, late[-1],
+             statistics.mean(row["looks"] for row in rows),
+             "%.1f" % statistics.mean(counted) if counted else "n/a"))
 
 
-def summary(build, rows):
+def summary(build, rows, what):
     """One line for every valid wait, then one per schedule: a candidate wait that
-    ended up on the poll is reported apart and never counted as announced."""
+    ended up on the poll is reported apart and never counted as announced. A
+    refusal is a finding on a healthy system, and is said as one."""
     valid = [row for row in rows if row["invalid"] is None]
     invalid = {}
     for row in rows:
         if row["invalid"]:
             invalid[row["invalid"]] = invalid.get(row["invalid"], 0) + 1
     print("%-9s valid %d of %d, invalid: %s" % (build, len(valid), len(rows), invalid or "none"))
+    refusals = sum(n for why, n in invalid.items() if why.startswith("refused: "))
+    if refusals:
+        print("%-9s FINDING: %d refused on a healthy system" % ("", refusals))
     if len(valid) < 2:
         print("%-9s too few valid waits to report" % "")
         return
-    stats("all", valid)
+    stats("all", valid, what)
     groups = {}
     for row in valid:
         groups.setdefault(row["schedule"], []).append(row)
     if build == "candidate":
         for label, group in sorted(groups.items()):
-            stats("announced" if label == "announced" else "poll", group)
-            if label != "announced":
+            stats(label if label in ("announced", "unsubscribed") else "poll", group, what)
+            if label.startswith("poll: "):
                 print("%-9s   why: %s" % ("", label[len("poll: "):]))
 
 
@@ -3997,45 +4123,53 @@ def alternated(sides, rounds, run):
     return cold, rows
 
 
-def latency(app, kind, rounds):
+def timed(app, kind, rounds, run, label, what):
     ready(app)
     sides = {name: Sidecar(path) for name, path in BUILDS.items()}
-    cold, rows = alternated(sides, rounds, lambda name, side: one(name, side, app, kind))
-    print("== %s %s" % (app, kind))
+    cold, rows = alternated(sides, rounds, lambda name, side: run(name, side, app, kind))
+    print("== %s %s%s" % (app, kind, label))
     for name in sides:
         print("%-9s cold: %s" % (name, json.dumps({k: cold[name].get(k) for k in
                                                      ("invalid", "late", "looks", "schedule")})))
-        summary(name, rows[name])
+        summary(name, rows[name], what)
 
 
-def quiet(app):
+def quiet(app, rounds, timeout_s):
+    """Waits that are never met: looks, messages and CPU. A candidate looks at
+    0, 100, then every 250 ms and at the deadline; each look above that count
+    is the application waking it while idle."""
     ready(app)
     if app != "textedit":
         navigate(app, int(now_ms() + 3_600_000), "never-shown")
         time.sleep(1.0)
+    ms = timeout_s * 1000
+    schedules = {"baseline": ms // 100 + 1, "candidate": 2 + math.ceil((ms - 100) / 250)}
     sides = {name: Sidecar(path) for name, path in BUILDS.items()}
     for kind in ("title", "value", "menu"):
         def run(name, side):
             until, named = condition(side, app, kind, "never-shown")
             if until is None:
-                return {"invalid": "the field was not listed once"}
+                return {"outcome": "the field was not listed once"}
             app_cpu, own_cpu = app_cpu_s(app), cpu_s(side.side.pid)
-            side.send({"action": "wait_for", "until": dict(until, timeout_ms=5000), **named})
+            side.send({"action": "wait_for", "until": dict(until, timeout_ms=ms), **named})
             _, reply = side.recv()
             lines = side.stderr()
             looks = reply.get("looks", 0)
-            return {"looks": looks, "app_cpu_ms": round((app_cpu_s(app) - app_cpu) * 1000),
+            return {"outcome": outcome(reply), "error": reply.get("error"), "looks": looks,
+                    "extra_looks": looks - schedules[name],
+                    "app_cpu_ms": round((app_cpu_s(app) - app_cpu) * 1000),
                     "helper_cpu_ms": round((cpu_s(side.side.pid) - own_cpu) * 1000),
                     "messages": messages(name, kind, looks, lines),
-                    "schedule": schedule(lines, kind)[0] if name == "candidate" else "poll"}
-        _, rows = alternated(sides, 3, run)
-        print("== %s quiet %s (5 s, never met)" % (app, kind))
+                    "schedule": schedule(lines, kind, looks)[0] if name == "candidate" else "poll"}
+        _, rows = alternated(sides, rounds, run)
+        print("== %s quiet %s (%d s, never met; a quiet schedule looks %s)"
+              % (app, kind, timeout_s, schedules))
         for name in sides:
             for row in rows[name]:
                 print("%-9s %s" % (name, json.dumps(row)))
 
 
-def stop():
+def stop(rounds):
     ready("safari")
     sides = {name: Sidecar(path) for name, path in BUILDS.items()}
 
@@ -4051,38 +4185,100 @@ def stop():
                   kind="control")
         _, resumed = side.recv()
         side.envelope["authorization_generation"] = resumed["authorization_generation"]
-        return {"pause_to_reply_ms": round(answered - paused), "error": reply.get("error"),
+        return {"pause_to_reply_ms": round(answered - paused), "outcome": outcome(reply),
                 "lines": side.stderr()}
-    _, rows = alternated(sides, 5, run)
+    _, rows = alternated(sides, rounds, run)
     print("== a Stop during a watched wait (Safari, window_title)")
     for name in sides:
         for row in rows[name]:
             print("%-9s %s" % (name, json.dumps(row)))
 
 
-def quit_mid_wait():
-    rows = []
-    for name in ("baseline", "candidate", "candidate", "baseline", "baseline", "candidate"):
-        subprocess.run(["open", "-a", "Safari"], check=True)
-        time.sleep(3)
-        ready("safari")
-        side = Sidecar(BUILDS[name])
-        sent = side.send({"action": "wait_for",
-                          "until": {"kind": "window_title", "contains": "never-shown",
-                                    "timeout_ms": 3000}})
-        time.sleep(0.8)
-        osa('tell application "Safari" to quit')
-        answered, reply = side.recv()
-        rows.append((name, {"after_ms": round(answered - sent), "reply": reply,
-                            "lines": side.stderr()}))
-        side.side.stdin.close()
-    print("== Safari quits mid-wait (window_title)")
-    for name, row in rows:
-        print("%-9s %s" % (name, json.dumps(row)))
+def reopened_safari():
+    subprocess.run(["open", "-a", "Safari"], check=True)
+    time.sleep(3)
+    ready("safari")
+    navigate("safari", int(now_ms() + 3_600_000), "never-shown")
+    time.sleep(1.0)
+
+
+def safari_quit():
+    osa('tell application "Safari" to quit')
+    for _ in range(50):
+        if not subprocess.run(["pgrep", "-x", "Safari"], capture_output=True).stdout:
+            return
+        time.sleep(0.1)
+    sys.exit("Safari did not quit within 5 s")
+
+
+def quit_mid_wait(name):
+    reopened_safari()
+    side = Sidecar(BUILDS[name])
+    sent = side.send({"action": "wait_for",
+                      "until": {"kind": "window_title", "contains": "never-shown", "timeout_ms": 3000}})
+    time.sleep(0.8)
+    osa('tell application "Safari" to quit')
+    answered, reply = side.recv()
+    row = {"after_ms": round(answered - sent), "outcome": outcome(reply), "reply": reply,
+           "lines": side.stderr()}
+    side.side.stdin.close()
+    return row
+
+
+def quit_before_wait(name):
+    """The wait names a listing of a Safari that has since quit: the candidate's
+    first look, then its observer, meet a dead pid."""
+    reopened_safari()
+    side = Sidecar(BUILDS[name])
+    named = safari_listed({name: side})[name]
+    safari_quit()
+    sent = side.send({"action": "wait_for", **named,
+                      "until": {"kind": "window_title", "contains": "never-shown", "timeout_ms": 3000}})
+    answered, reply = side.recv()
+    row = {"after_ms": round(answered - sent), "outcome": outcome(reply), "reply": reply,
+           "lines": side.stderr()}
+    side.side.stdin.close()
+    return row
+
+
+def quits(rounds):
+    order = ["baseline", "candidate", "candidate", "baseline"] * rounds
+    for label, run in (("quits 0.8 s into the wait", quit_mid_wait),
+                       ("quit before the wait, which names its listing", quit_before_wait)):
+        rows = [(name, run(name)) for name in order[:2 * rounds]]
+        print("== Safari %s (window_title, 3 s)" % label)
+        for name, row in rows:
+            print("%-9s %s" % (name, json.dumps(row)))
     subprocess.run(["open", "-a", "Safari"], check=True)
 
 
-def busy():
+def stalled(rounds):
+    """Safari stopped 0.8 s into a watched 3 s wait, after the candidate has
+    subscribed, and let run again once the reply is in."""
+    ready("safari")
+    navigate("safari", int(now_ms() + 3_600_000), "never-shown")
+    time.sleep(1.0)
+    sides = {name: Sidecar(path) for name, path in BUILDS.items()}
+
+    def run(name, side):
+        named = safari_listed({name: side})[name]
+        sent = side.send({"action": "wait_for", **named,
+                          "until": {"kind": "window_title", "contains": "never-shown",
+                                    "timeout_ms": 3000}})
+        time.sleep(0.8)
+        with stopped("safari"):
+            answered, reply = side.recv()
+        time.sleep(0.5)
+        return {"after_ms": round(answered - sent), "outcome": outcome(reply),
+                "looks": reply.get("looks"), "lines": side.stderr()}
+    _, rows = alternated(sides, rounds, run)
+    print("== Safari stopped 0.8 s into a watched wait (window_title, 3 s)")
+    for name in sides:
+        for row in rows[name]:
+            print("%-9s %s" % (name, json.dumps(row)))
+
+
+def busy(rounds):
     """TextEdit stopped 150 ms of every 200 for the whole step, never longer: its
     accessibility answers come late but come. The thread ends by itself after
     2,000 cycles at most and always leaves TextEdit running."""
@@ -4112,53 +4308,86 @@ def busy():
                 sent = side.send({"action": "wait_for", "until": dict(until, timeout_ms=2000)})
                 answered, reply = side.recv()
                 return {"wall": answered - sent, "waited_ms": reply.get("waited_ms", 0),
-                        "looks": reply.get("looks"), "lines": side.stderr()}
-            _, rows = alternated(sides, 10, run)
-            wall = {name: statistics.median(row["wall"] for row in rows[name]) for name in sides}
-            waited = {name: statistics.median(row["waited_ms"] for row in rows[name]) for name in sides}
-            print("== busy TextEdit, %s, 2 s never met: median wall %s, median waited_ms %s"
-                  % (kind, wall, waited))
-            if kind == "title":
-                print("   add ~ %.0f ms (baseline waited_ms - candidate's), removal ~ %.0f ms "
-                      "(candidate wall - baseline's)" % (waited["baseline"] - waited["candidate"],
-                                                        wall["candidate"] - wall["baseline"]))
+                        "looks": reply.get("looks", 0), "outcome": outcome(reply),
+                        "lines": side.stderr()}
+            _, rows = alternated(sides, rounds, run)
+            print("== busy TextEdit, %s, 2 s never met" % kind)
             for name in sides:
+                answers = sorted({row["outcome"] for row in rows[name]})
                 lines = sorted({line for row in rows[name] for line in row["lines"]})
-                print("   %-9s stderr: %s" % (name, lines))
+                print("   %-9s median wall %.0f ms, waited_ms %.0f, looks %.0f; answers %s; stderr %s"
+                      % (name, statistics.median(row["wall"] for row in rows[name]),
+                         statistics.median(row["waited_ms"] for row in rows[name]),
+                         statistics.median(row["looks"] for row in rows[name]), answers, lines))
     finally:
         done.set()
         cycler.join()
 
 
+def both(sides, named, until):
+    """The same wait sent to both builds at once, each naming its own listing of
+    Safari: what each answered, after how long, and its stderr."""
+    sent = {name: side.send({"action": "wait_for", **named[name], "until": dict(until, timeout_ms=3000)})
+            for name, side in sides.items()}
+    for name, side in sides.items():
+        answered, reply = side.recv()
+        print("%-9s %-12s after %.0f ms: %s  stderr: %s"
+              % (name, until["kind"], answered - sent[name], outcome(reply), side.stderr()))
+
+
+WATCHED = {"kind": "window_title", "contains": "never-shown"}
+UNWATCHED = {"kind": "appears", "role": "button", "name": "never-shown"}
+
+
 def refused():
     ready("safari")
     navigate("safari", int(now_ms() + 3_600_000), "never-shown")
-    time.sleep(0.5)
+    time.sleep(1.0)
     sides = {name: Sidecar(path) for name, path in BUILDS.items()}
-    input("Now withdraw the grant, or stop Safari, then press return within 25 s: ")
-    for until in ({"kind": "window_title", "contains": "never-shown"},
-                  {"kind": "appears", "role": "button", "name": "never-shown"}):
-        for name, side in sides.items():
-            sent = side.send({"action": "wait_for", "until": dict(until, timeout_ms=3000)})
-            answered, reply = side.recv()
-            print("%-9s %-12s after %.0f ms: %s  stderr: %s"
-                  % (name, until["kind"], answered - sent, json.dumps(reply), side.stderr()))
+    named = safari_listed(sides)
+    input("Now withdraw the grant, then press return within 20 s: ")
+    for until in (WATCHED, UNWATCHED):
+        both(sides, named, until)
+
+
+def unanswered():
+    """Safari stopped by the bench for both builds' waits, never longer, and let
+    run again on every way out."""
+    ready("safari")
+    navigate("safari", int(now_ms() + 3_600_000), "never-shown")
+    time.sleep(1.0)
+    sides = {name: Sidecar(path) for name, path in BUILDS.items()}
+    named = safari_listed(sides)
+    with stopped("safari"):
+        for until in (WATCHED, UNWATCHED):
+            both(sides, named, until)
+
+
+def rounds_arg(at, default):
+    return int(ARGS[at]) if len(ARGS) > at else default
 
 
 if STEP == "latency":
-    latency(ARGS[0], ARGS[1], int(ARGS[2]) if len(ARGS) > 2 else 40)
+    timed(ARGS[0], ARGS[1], rounds_arg(2, 40), one, "", "change-to-answer")
+elif STEP == "held":
+    timed(ARGS[0], ARGS[1], rounds_arg(2, 40), held_one, " (held before the wait)", "send-to-answer")
 elif STEP == "quiet":
-    quiet(ARGS[0])
+    quiet(ARGS[0], rounds_arg(1, 3), rounds_arg(2, 25))
 elif STEP == "stop":
-    stop()
+    stop(rounds_arg(0, 5))
 elif STEP == "quit":
-    quit_mid_wait()
+    quits(rounds_arg(0, 3))
+elif STEP == "stalled":
+    stalled(rounds_arg(0, 5))
 elif STEP == "busy":
-    busy()
+    busy(rounds_arg(0, 10))
 elif STEP == "refused":
     refused()
+elif STEP == "unanswered":
+    unanswered()
 else:
-    sys.exit("steps: latency APP KIND [ROUNDS] | quiet APP | stop | quit | busy | refused")
+    sys.exit("steps: latency APP KIND [ROUNDS] | held APP KIND [ROUNDS] | quiet APP [ROUNDS] [SECONDS]"
+             " | stop [ROUNDS] | quit [ROUNDS] | stalled [ROUNDS] | busy [ROUNDS] | refused | unanswered")
 PYEOF
 ```
 
@@ -4169,13 +4398,49 @@ terminal you run them from:
 bench() { COMPUX_DISCLAIMED=1 python3 /tmp/waitbench.py /tmp/compux-baseline /tmp/compux-candidate "$@"; }
 ```
 
-## 1. The handshake (20 seconds, fails fastest)
+A step the bench stops in, by Ctrl-C, SIGTERM or SIGHUP, lets TextEdit or Safari run
+again on its way out. If it is killed some other way, run `kill -CONT $(pgrep -x
+TextEdit) $(pgrep -x Safari)`.
 
-`bench latency safari title 2`
+## 1. A dry pass: the handshake first, then every step twice
 
-It must run to its report: both builds said `"protocol_version": 13` (the script
+```sh
+bench latency safari title 2
+bench latency safari value 2
+```
+
+Both must run to their report: both builds said `"protocol_version": 13` (the script
 asserts it), because this change moves no wire. A refusal on the first wait means the
 terminal has no Accessibility grant, and nothing below is worth running until it does.
+`safari value` is here because Safari's field is served by its web content process
+while the candidate registers `AXValueChanged` on it through an observer made for
+Safari's own pid, and whether Safari takes that is not known until this runs: write
+down its candidate schedule (`announced`, or `poll` and why). Any refusal on a healthy
+system is a finding: write it down and stop.
+
+Then every other step, two rounds each, so a step that cannot run on this Mac fails
+here and not an hour into the timed runs:
+
+```sh
+for app in textedit safari chrome; do
+  for kind in title value menu; do bench latency $app $kind 2; bench held $app $kind 2; done
+done
+bench stop 2; bench quit 2; bench stalled 2; bench busy 2; bench unanswered
+```
+
+`bench refused` is left out: it needs the grant taken away, which is step 7.
+
+Last, the schedule itself, before any timed run:
+
+```sh
+bench quiet textedit 1 5
+```
+
+Required: on every kind, every baseline wait 51 looks and every candidate wait 22, each
+candidate wait `announced`. 21 is a build that subscribed before its first look, not
+this one; 51 on the candidate is a wait on the poll (read its schedule and the line
+that put it there); 23 or 24 is TextEdit waking it. Run it again on anything but 22,
+and do not go on to step 2 until a whole run reads 51 and 22.
 
 ## 2. Change to answer: nine rows
 
@@ -4185,33 +4450,35 @@ for app in textedit safari chrome; do
 done
 ```
 
-Run the whole set three times, an hour apart; a difference that does not hold across
+Run steps 2 and 2b three times, an hour apart; a difference that does not hold across
 the three runs is not one. Fill in, for each run:
 
-| App | Kind | Build | valid / n | p50 ms | p95 ms | max ms | looks | messages | announced / poll |
-|---|---|---|---|---|---|---|---|---|---|
-| TextEdit | window_title | baseline | | | | | | | — |
-| TextEdit | window_title | candidate | | | | | | | |
-| TextEdit | value | baseline | | | | | | | — |
-| TextEdit | value | candidate | | | | | | | |
-| TextEdit | menu_open | baseline | | | | | | n/a | — |
-| TextEdit | menu_open | candidate | | | | | | n/a | |
-| Safari | window_title | baseline | | | | | | | — |
-| Safari | window_title | candidate | | | | | | | |
-| Safari | value | baseline | | | | | | | — |
-| Safari | value | candidate | | | | | | | |
-| Safari | menu_open | baseline | | | | | | n/a | — |
-| Safari | menu_open | candidate | | | | | | n/a | |
-| Chrome | window_title | baseline | | | | | | | — |
-| Chrome | window_title | candidate | | | | | | | |
-| Chrome | value | baseline | | | | | | | — |
-| Chrome | value | candidate | | | | | | | |
-| Chrome | menu_open | baseline | | | | | | n/a | — |
-| Chrome | menu_open | candidate | | | | | | n/a | |
+| App | Kind | Build | valid / n | refused | p50 ms | p95 ms | max ms | looks | messages | announced / poll |
+|---|---|---|---|---|---|---|---|---|---|---|
+| TextEdit | window_title | baseline | | | | | | | | — |
+| TextEdit | window_title | candidate | | | | | | | | |
+| TextEdit | value | baseline | | | | | | | | — |
+| TextEdit | value | candidate | | | | | | | | |
+| TextEdit | menu_open | baseline | | | | | | | n/a | — |
+| TextEdit | menu_open | candidate | | | | | | | n/a | |
+| Safari | window_title | baseline | | | | | | | | — |
+| Safari | window_title | candidate | | | | | | | | |
+| Safari | value | baseline | | | | | | | | — |
+| Safari | value | candidate | | | | | | | | |
+| Safari | menu_open | baseline | | | | | | | n/a | — |
+| Safari | menu_open | candidate | | | | | | | n/a | |
+| Chrome | window_title | baseline | | | | | | | | — |
+| Chrome | window_title | candidate | | | | | | | | |
+| Chrome | value | baseline | | | | | | | | — |
+| Chrome | value | candidate | | | | | | | | |
+| Chrome | menu_open | baseline | | | | | | | n/a | — |
+| Chrome | menu_open | candidate | | | | | | | n/a | |
 
-Take the numbers from each build's `all` line, and the announced / poll split from the
+Take the numbers from each build's `all` line, the refusals from its `invalid` line
+(each with its detail, beside the table), and the announced / poll split from the
 candidate's `announced` and `poll` lines, with the reason the bench prints for a poll
-wait. The cold rows are written down beside the table, never averaged in.
+wait. The cold rows are written down beside the table, never averaged in. A row with
+fewer than 30 valid waits for either build does not count in step 8: write down why.
 
 Reading the rows:
 
@@ -4228,53 +4495,105 @@ Reading the rows:
 * **A candidate wait on the poll** is answered as the baseline answers, in as many looks.
   Write down the reason line: `-25207` or `-25208` (the application does not post that
   notification), `-25202` (the control was gone), `-25204` (the application was busy).
-* **A `value` row whose candidate waits are all invalid** for `the field was not listed
-  once` means the page or the document did not show one field: fix the setup, not the
+* **A refusal** on any row is a finding, whichever build gave it: the setup is healthy,
+  so nothing should refuse.
+* **A `value` row whose waits are all invalid** for `the field was not listed once`
+  means the page or the document did not show one field: fix the setup, not the
   numbers.
 
-## 3. A quiet five seconds: looks, messages and CPU (no change)
+## 2b. A condition that already holds
+
+```sh
+for app in textedit safari chrome; do
+  for kind in title value menu; do bench held $app $kind 40; done
+done
+```
+
+Each wait is sent after its change is made, so its first look answers it. The bench
+records the time from sending the wait to its answer and the messages per build, and
+fills the same table as step 2 with `send-to-answer` in place of change-to-answer. A
+wait its first look did not answer is invalid (`not held at its first look`).
+
+Expected: both builds answer in one look, the candidate's waits are all `unsubscribed`
+with no stderr line, its messages equal the baseline's (one look: 3 on `window_title`,
+5 on `value`), and its send-to-answer is the baseline's within noise. The messages are
+derived from `looks`, as in step 2, so that zero subscription messages is the code's
+claim; what this row measures is that no time went to subscribing. These rows count
+toward "slower" in step 8.
+
+## 3. A quiet 25 seconds: looks, messages and CPU (no change)
 
 ```sh
 for app in textedit safari chrome; do bench quiet $app; done
 ```
 
-Each build waits 5 s, three times, alternated, for a title, a value and a menu that never
-come, and the bench reads, around each wait, the CPU time the application used (with
-its web content processes for a browser) and the CPU time the helper used. Write down,
-per app, kind and build, the mean of `looks`, `messages`, `app_cpu_ms` and
-`helper_cpu_ms`, and the candidate's schedules.
+Each build waits 25 s, three times, alternated, for a title, a value and a menu that
+never come, and the bench reads, around each wait, the CPU time the application used
+(with its web content processes for a browser) and the CPU time the helper used. Write
+down, per app, kind and build, the mean of `looks`, `extra_looks`, `messages`,
+`app_cpu_ms` and `helper_cpu_ms`, the candidate's schedules, and any `error`: a refused
+quiet wait is a finding.
 
-Expected when the application posts nothing while it sits there: 51 looks for the
-baseline against 21 for the candidate on every kind; 153 messages against 71 on
-`window_title` and 255 against 109 on `value`; less application CPU and less helper CPU
-for the candidate. A candidate with well above 21 looks was woken by the application's
-own notifications while idle: write down how many, per app. A candidate whose CPU is not
-below the baseline's on a row where its looks are, write down too: it means the looks
-were not what the application spent its time on.
+Expected when the application posts nothing while it sits there: 251 looks for the
+baseline against 102 for the candidate on every kind; 753 messages against 314 on
+`window_title` and 1255 against 514 on `value`; less application CPU and less helper CPU
+for the candidate. A candidate whose CPU is not below the baseline's on a row where its
+looks are, write down too: it means the looks were not what the application spent its
+time on.
+
+**Idle wake-ups.** `extra_looks` is a wait's looks above its build's quiet schedule
+(251 or 102). An idle wake-up costs the candidate two looks, the one it brings and the
+one 100 ms after it; since the tick then counts from the first of the two, each wake-up
+adds one to two looks to the count. Write down the mean `extra_looks` per app, kind and
+build (the baseline's is 0 unless a look ran long). `value` is asked for on the
+application as well as on the control: a `value` row with many more extra looks than the
+`window_title` row on the same app is the application announcing values of controls the
+wait does not read. Whether the application's registration stays is decided from these
+rows, not before.
 
 ## 4. Stop during a watched wait
 
 `bench stop`
 
 Each build waits on Safari's title, five times, alternated, and 0.7 s in the bench
-pauses the helper, then resumes it. Expected: every wait answers `"error": "cancelled"`,
-and the time from the pause to the reply is within one 25 ms slice plus the removal of
-the candidate's four names, which an idle Safari answers in a few ms and the candidate
-never spends more than 100 ms on. A candidate answer more than 100 ms after the
-baseline's fails the check.
+pauses the helper, then resumes it; by then every candidate wait has looked once and
+subscribed. Expected: every wait answers `refused: cancelled: …`, and the time from the
+pause to the reply is within one 25 ms slice plus the removal of the candidate's four
+names, which an idle Safari answers in a few ms and the candidate never spends more
+than 100 ms on. A candidate answer more than 100 ms after the baseline's fails the
+check.
 
-## 5. Safari quits during a wait
+## 5. Safari quits or stops during a wait
 
 `bench quit`
 
-The bench starts Safari, sends a `window_title` wait of 3 s, quits Safari 0.8 s in, and
-does it six times, alternating the builds (it reopens Safari at the end). Expected: the
-candidate answers what the baseline answers (the same `ok`, `error` or `met`), within
-100 ms of the baseline's time, and writes no `removal refused` line: a removal from an
-application that has gone answers `-25202` or `-25204`, which ends removing without a
-word. Write
-down what both answer; a candidate that answers otherwise than the baseline fails the
-check, because the watch must not change what a wait answers.
+Two rows, each six waits alternating the builds, on `window_title` for 3 s; the bench
+reopens Safari before each wait and at the end:
+
+* **Safari quits 0.8 s into the wait.** Expected: the candidate answers what the
+  baseline answers (the same `outcome`), within 100 ms of the baseline's time. On its
+  stderr, nothing, or one `… removal not answered in time (AXError -25204) …` line: an
+  application that has gone answers its first removal `-25202`, which ends removing
+  without a word, or `-25204`, which ends it with that line. A `removal refused` line
+  fails the check.
+* **Safari quit before the wait**, which names the listing it made of Safari's page
+  before the quit. The candidate's first look meets a dead pid, and so does its
+  `AXObserverCreate`. Expected: the candidate answers what the baseline answers. A
+  candidate that refuses (`refused: ax_action_failed: …`) where the baseline answers
+  otherwise is a finding: the watch changed what a wait answers. Write down both
+  answers whatever they are.
+
+`bench stalled`
+
+Each build waits 3 s on Safari's title, five times, alternated, the wait naming a
+listing of Safari's page; 0.8 s in, after the candidate has subscribed, the bench stops
+Safari, and lets it run again once the reply is in. Expected: both builds answer the
+same `outcome`, and the candidate within 100 ms of the baseline's time. Its removals
+meet a stopped Safari, so one `… removal not answered in time (AXError -25204) …` line
+per wait, or none, is accepted; `removal refused` fails.
+
+A candidate that answers otherwise than the baseline in any row here fails the check,
+because the watch must not change what a wait answers.
 
 ## 6. Adding and removing on a busy application
 
@@ -4283,59 +4602,67 @@ check, because the watch must not change what a wait answers.
 For the whole step TextEdit is stopped 150 ms of every 200, never longer, so its
 accessibility answers come late but within the 250 ms each message may take. Each build
 waits 2 s, ten times, alternated, for a title that never comes, then for a button that
-never appears. The bench prints the median wall time and median `waited_ms` per build,
-and for the title the time spent adding (the baseline's `waited_ms` less the
-candidate's, since the candidate's subscribing counts against its timeout and
-`waited_ms` counts from the first look) and removing (the candidate's wall time less the
-baseline's). Expected: adding up to a few hundred ms (four names, each up to 150 ms
-late); removing at most 100 ms, after which the candidate writes `removals spent their
-100 ms before …` and the observer's release ends the rest, which is allowed in this step
-and only here; a `not taken (AXError -25204)` line when a name met the stop and waited
-past its timeout, which puts that wait on the poll; the `appears` rows alike for both
-builds, since `appears` subscribes to nothing.
+never appears. The bench prints per build the median wall time, `waited_ms` and looks,
+the answers, and the stderr lines.
 
-The thread that stops TextEdit ends by itself and always lets it run again, also on
-Ctrl-C. If the bench is killed some other way, run `kill -CONT $(pgrep -x TextEdit)`.
+Removing is the candidate's median wall time less the baseline's. Adding is not
+measured: the candidate subscribes after its first look and inside its `waited_ms`,
+which counts from that look, so both builds report about 2,000 ms, and the reply carries
+nothing that says how long subscribing took. A `subscribe_ms` field on the `wait_for`
+reply would; this change adds no wire, so that is left as an option.
+
+Expected: both builds answer `not met`; removing at most 100 ms, after which the
+candidate writes `removals spent their 100 ms before …`, or a removal TextEdit did not
+answer in time writes `… removal not answered in time (AXError -25204) …`, either
+allowed in this step; a `not taken (AXError -25204)` line when a name met the stop and
+waited past its timeout, which puts that wait on the poll; the `appears` rows alike for
+both builds, since `appears` subscribes to nothing.
 
 ## 7. Broken against busy: refused or on the poll
 
-`bench refused`
+Both runs point Safari at the page with no change ahead and start both builds; each
+lists Safari's page while Safari is in front, and every wait names that listing, so it
+reads Safari and not the terminal you work in. Each build then gets, at the same time
+as the other, a `window_title` wait of 3 s, which subscribes, and then an `appears`
+wait, which does not.
 
-Run it twice. Each time the script points Safari at the page with no change ahead,
-starts both builds and stops; then each build gets a `window_title` wait, which
-subscribes, and an `appears` wait, which does not:
+`bench refused`, a broken system: when the bench asks, turn the launching terminal off
+in System Settings, Privacy & Security, Accessibility, then press return within 20 s.
+On the `window_title` wait the candidate must answer right after its first look,
+`refused: ax_action_failed: …`, the detail naming AXError `-25211` and where it failed
+(`AXObserverCreate`, or `AXTitleChanged`, the first name it asks for). Write down what
+the baseline answers in its 3 s. Turn the terminal back on.
 
-* **First run, a broken system:** turn the launching terminal off in System Settings,
-  Privacy & Security, Accessibility, then press return. On the `window_title` wait the
-  candidate must answer at once, `ok: false`, `ax_action_failed`, the detail naming
-  AXError `-25211` and where it failed (`AXObserverCreate`, or `AXTitleChanged`, the
-  first name it asks for). Write down what the baseline answers in its 3 s. Turn the
-  terminal back on.
-* **Second run, a busy application:** in another terminal `kill -STOP $(pgrep -x
-  Safari)`, press return, and once both builds have answered both waits `kill -CONT
-  $(pgrep -x Safari)`. On the `window_title` wait the candidate must answer what the
-  baseline answers, after about as long, and its stderr must carry `pid …:
-  AXTitleChanged on the application not taken (AXError -25204): this wait looks at the
-  poll`. A refusal here fails the check: a busy application is not a broken system.
+`bench unanswered`, a busy application: the bench stops Safari itself for both builds'
+waits and lets it run again on every way out. On the `window_title` wait the candidate
+must answer what the baseline answers, after about as long, and its stderr must carry
+`pid …: AXTitleChanged on the application not taken (AXError -25204): this wait looks
+at the poll`. A refusal here fails the check: a busy application is not a broken system.
 
 In both runs the `appears` wait subscribes to nothing, so the candidate must answer it
-as the baseline does: the same reply, after about as long, and no stderr line.
+as the baseline does: the same answer, after about as long, and no stderr line.
 
-## 8. The decision
+## 8. The decision (proposed, owner to confirm)
 
-**Ship if `window_title` and `value` show a p50 gain and no row is slower than the
-baseline; otherwise drop it.** Read on the `all` lines of step 2:
+Each kind is decided on its own: `window_title`, `value` and `menu_open` each ship
+watched or stay on the poll. A kind that does not ship comes off the announced list
+(`Condition::announced` in `semantic.rs`), which puts its waits back on the poll and
+changes nothing else. Read on the `all` lines of steps 2 and 2b:
 
-* **A p50 gain** on a kind: on every app whose waits on that kind were announced, the
-  candidate's p50 is below the baseline's in each of the three runs, and at least one
-  app's were. An app whose waits all ran on the poll shows no gain and counts only
-  against the next rule.
-* **A slower row**: any of the nine rows, `menu_open` included, whose candidate p50 or
-  p95 is above the baseline's in two of the three runs.
+* **A row counts** only with at least 30 valid waits per build in that run.
+* **A kind ships** when, on every app where its candidate waits were announced, the
+  candidate's p50 is at least 10 ms below the baseline's in all three runs, at least one
+  app's waits were announced, and none of that kind's rows is slower.
+* **A slower row** is one, in step 2 or 2b, on any app, announced or not, whose
+  candidate p50 is more than 15 ms above the baseline's, or whose p95 is more than 30 ms
+  above, in each of the three runs.
 
 Steps 4 to 7 are pass or fail: a failure there is a defect to fix before shipping,
 whatever the rows say. The looks, messages and CPU of step 3 are written down beside
-the decision and do not enter it.
+the decision.
+
+**Left for the owner:** when a kind's latency ties within those margins, neither 10 ms
+faster nor slower, may step 3's looks, messages and CPU carry the decision?
 
 ## 9. What this check still cannot prove
 
@@ -4347,11 +4674,14 @@ the decision and do not enter it.
   registrations in another application. The unit tests prove a removal for every name
   taken on every way out of a wait, and that releasing the observer ends what a busy
   application did not let it remove; this check only shows that the waits end in time.
+* **How long subscribing takes**, and how many messages any wait sent: the reply says
+  neither (steps 6 and 0).
 * **A state that comes and goes.** A state nothing announces that lasts 100 to 250 ms
   can fall between two of the candidate's looks; the bench's changes stay, so it never
   sees that. A condition that stays held is never missed.
 * **A window's description and a late menu.** A window with no title is labelled by its
-  description, which no notification announces, and under a binding a menu the window
-  server ties to the window more than 25 ms after its `AXMenuOpened` is not yet the
-  window's at the look; both are found by the tick, at worst 250 ms late. No row here
-  has a titleless window or a binding.
+  description, which no notification announces, so it is found by the tick, at worst
+  250 ms late. Under a binding, a menu that becomes the bound window's (opens inside it,
+  or names it as its `AXWindow`) only after the look its `AXMenuOpened` brought is found
+  by a later look: the one 100 ms after that look, or the next one when it becomes the
+  window's later still. No row here has a titleless window or a binding.
