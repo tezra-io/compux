@@ -1511,15 +1511,14 @@ fn semantic_refusal(ax: &dyn ax::Ax) -> Option<Failure> {
 }
 
 /// The binding modes `select_target` takes on this session, and none where no
-/// window can be bound.
+/// window can be bound: exactly those a selection is not refused in
+/// ([`unbindable`]), so the handshake cannot offer one a selection refuses.
 fn target_modes(pixels: &Pixels, ax: &dyn ax::Ax) -> Vec<&'static str> {
-    [
-        (semantic_refusal(ax).is_none(), wire::Mode::Semantic),
-        (targets_supported(pixels), wire::Mode::Visual),
-    ]
-    .into_iter()
-    .filter_map(|(offered, mode)| offered.then_some(mode.as_str()))
-    .collect()
+    [wire::Mode::Semantic, wire::Mode::Visual]
+        .into_iter()
+        .filter(|mode| unbindable(*mode, pixels, ax).is_none())
+        .map(wire::Mode::as_str)
+        .collect()
 }
 
 /// Which capture this build really has. `window` is a bound target's stream, and it
