@@ -4503,7 +4503,8 @@ bench latency safari value 2
 
 Both must run to their report: both builds said `"protocol_version": 13` (the script
 asserts it), because this change moves no wire. A refusal on the first wait means the
-terminal has no Accessibility grant, and nothing below is worth running until it does.
+terminal holds neither grant step 0 names, and nothing below is worth running until it
+does.
 `safari value` is here because Safari's field is served by its web content process
 while the candidate registers `AXValueChanged` on it through an observer made for
 Safari's own pid, and whether Safari takes that is not known until this runs: write
