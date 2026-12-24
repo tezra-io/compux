@@ -350,6 +350,16 @@ modifier down, no button held, and the clipboard still holding the owner's own t
   it re-execs into its own (unsigned, brand-new) identity, which has no grant — which
   step 3 uses on purpose. The terminal needs **Screen Recording** too now, because
   every step that clicks takes a screenshot first to have an image to aim at.
+* **macOS 27.3 moved the Accessibility grant.** A terminal already in Privacy &
+  Security, Accessibility (granted before 27.3) keeps it, and nothing here changes.
+  Otherwise that list takes only assistive technology: add the terminal under
+  **System & App Protection Override** instead, then either choose the apps the
+  steps touch, each at **At Any Time** (never **Ask First**: a prompt mid-step
+  spoils the step), or pick **Bypass System Protections** for the sitting and
+  remove it afterwards. macOS may show its own indicator while the terminal
+  controls another app; that is expected, and it is not compux's badge. Write down
+  which pane the grant came from: whether the accessibility API behaves the same
+  under the Override is part of what a run shows.
 * **Coordinates are pixels in the image the action names** — the screenshot the
   script takes for it, whose long edge is at most 1366, not physical pixels. Pick a
   point over empty desktop; it does not have to be precise for any step here.
@@ -1658,7 +1668,11 @@ that badge's Stop even when the daemon cannot answer.
   answers **`screen_recording_not_granted`** is the grant and nothing else, and
   the remedy is System Settings, Privacy & Security, Screen Recording, then a
   restart of the helper. `capture_unavailable` is a different fault and step 2
-  says what to do about it.
+  says what to do about it. On macOS 27.3 a terminal not already in Accessibility
+  takes the grant under System & App Protection Override, as the slice-2 section
+  says: the fixture app at **At Any Time**, or Bypass System Protections for the
+  sitting. macOS's own control indicator may appear; it is not the badge. Write
+  down which pane the grant came from.
 * `cx.py` from the slice-2 section drives everything below and takes
   `select_target` like any other action. Every `select_target` here names
   `"mode":"visual"`: one without a mode is `invalid_argument` and binds nothing.
@@ -3341,7 +3355,14 @@ withdrawn and works again under the same `target_id` once it is back.
   `cargo build --release`, and `compux-indicator` beside it (`hello` says
   `"indicator": "present"`).
 * **Accessibility on the launching terminal**, with `COMPUX_DISCLAIMED=1` as in
-  every section. Step 5 takes it away and gives it back.
+  every section. Step 5 takes it away and gives it back. On macOS 27.3 a terminal
+  not already in Accessibility takes it under System & App Protection Override, as
+  the slice-2 section says: every application step 2 names at **At Any Time**
+  (never Ask First), or Bypass System Protections for the sitting. macOS's own
+  control indicator may appear; it is neither the screen-recording indicator step 2
+  watches for nor the badge. Write down which pane the grant came from: whether the
+  window match behaves the same under the Override is part of what this check
+  records.
 * **Screen Recording off for the launching terminal**, for the whole check. A
   semantic binding names its window by the window id its accessibility window gives
   (`_AXUIElementGetWindow`, a private macOS function), never by a title, so it needs
@@ -3452,8 +3473,10 @@ and `"target_mode": "semantic"`, and the pointer did not move.
 
 ## 5. The grant withdrawn, and given back (no input)
 
-With the fixture window still bound, turn the launching terminal off in System
-Settings, Privacy & Security, Accessibility, and on the same sidecar:
+With the fixture window still bound, switch off the grant the launching terminal
+holds (step 0): its row in Privacy & Security, Accessibility, or, under System &
+App Protection Override, the fixture app's row or Bypass System Protections. Then,
+on the same sidecar:
 
 ```sh
 {"action":"elements","target_id":"<its target_id>"}
@@ -3464,7 +3487,7 @@ window did not close. The detail says the accessibility window "refused to
 answer" or "did not answer in time" and names the Accessibility grant. Write down
 which, and whether it came at once or after a wait.
 
-Turn the terminal back on and send the same line. The same `target_id` must work
+Switch that grant back on and send the same line. The same `target_id` must work
 again, because every request proves the binding afresh. If it still refuses until
 the helper is restarted, write that down: whether a grant given back reaches a
 running helper is part of what this step records.
