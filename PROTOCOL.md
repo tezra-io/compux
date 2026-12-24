@@ -1142,8 +1142,10 @@ nothing it proves with a picture:
   Accessibility grant alone, never Screen Recording. Anything but exactly one, an application that refuses the
   read or does not answer it in time included, and a request whose deadline comes before every one is read, is
   `ax_binding_unavailable`, its detail says which, and nothing is bound: a semantic binding is nothing but its
-  controls, so it never binds with `ax_binding: "unavailable"` as a visual one may. Only a window no accessibility
-  window names, or several name, is sent to mode visual; a grant missing or an application busy is not.
+  controls, so it never binds with `ax_binding: "unavailable"` as a visual one may. A window left unread refuses
+  only when none matched, and once one has matched only a second match or the deadline refuses. The detail sends
+  the caller to mode visual only where no accessibility window names the window, several do, or one names no window
+  at all; never for a missing grant or a busy application.
 - **Still that window.** Before every request naming it, the accessibility window it was bound through still
   answers. One that names nothing now (the window closed, whatever window has its id since) is
   `target_unavailable`, and so is a window whose id the window server now lists for another process. One that

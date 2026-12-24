@@ -505,7 +505,8 @@ pub struct Selecting<'a> {
     pub ax: &'a Rc<dyn crate::ax::Ax>,
     pub identities: &'a app_identity::Reader,
     /// When the request must have answered, on the gate's clock, where it named a
-    /// `deadline_ms`: the wait for the bound process's identity ends there.
+    /// `deadline_ms`: the match of the window's accessibility window and the wait for
+    /// the bound process's identity both end there.
     pub cutoff_ms: Option<u64>,
     pub launcher: &'a Arc<dyn indicator::Launcher>,
     pub emitter: &'a crate::capture::Emitter,
@@ -874,23 +875,29 @@ enum Unproved {
     NoWindows,
     /// Every one answered, and none is it.
     NoneIsIt,
-    /// One answered nothing, for this reason, and none of the others is it.
+    /// One answered nothing, or named no window, for this reason, and none of the
+    /// others is it.
     Unread(crate::ax::Unread),
     /// The request's deadline came before every one was read.
     Deadline,
 }
 
 /// The application's accessibility windows matched against this window
-/// ([`matches_window`]), one read each, and none started once the request's
-/// cutoff (on the gate's clock) has passed: what is left unread proves nothing.
+/// ([`matches_window`]), one read each, and no read started once the request's
+/// cutoff (on the gate's clock) has passed, the list of them included: what is
+/// left unread proves nothing.
 fn match_accessibility(
     ax: &Rc<dyn crate::ax::Ax>,
     window: &WindowFacts,
     gate: &Gate,
     cutoff_ms: Option<u64>,
 ) -> Matched {
+    let due = || cutoff_ms.is_some_and(|cutoff| gate.now_ms() >= cutoff);
     if !ties_windows(ax.as_ref()) {
         return Matched::None(Unproved::NoWindowIds);
+    }
+    if due() {
+        return Matched::None(Unproved::Deadline);
     }
     let windows = crate::ax::application_windows(ax, window.pid);
     if windows.is_empty() {
@@ -900,7 +907,7 @@ fn match_accessibility(
     let mut matching = Vec::new();
     let mut unproved = Unproved::NoneIsIt;
     for candidate in windows {
-        if cutoff_ms.is_some_and(|cutoff| gate.now_ms() >= cutoff) {
+        if due() {
             return Matched::None(Unproved::Deadline);
         }
         match matches_window(ax, candidate.handle(), window) {
@@ -939,9 +946,9 @@ fn bind_accessibility(
 
 /// The accessibility window a semantic binding is made through: exactly one of the
 /// application's, as above, or no binding. A semantic binding is nothing but its
-/// controls, so anything else is refused, and says why: only a window that no
-/// accessibility window is, of an application that answered for every one, is
-/// sent to the mode that captures.
+/// controls, so anything else is refused, and says why: only a window no
+/// accessibility window was proved to be, where every one answered or one names no
+/// window at all, is sent to the mode that captures.
 fn accessible(
     ax: &Rc<dyn crate::ax::Ax>,
     window: &WindowFacts,
@@ -984,8 +991,9 @@ fn unproved_detail(why: Unproved) -> &'static str {
              answers"
         }
         Unproved::Unread(crate::ax::Unread::Refused) => {
-            "one of the application's accessibility windows refused to say which window it is \
-             (unavailable): the Accessibility grant may be missing or withdrawn"
+            "one of the application's accessibility windows names no window (unavailable): the \
+             application does not tie its accessibility windows to its windows, or the \
+             Accessibility grant was withdrawn; select it with mode visual"
         }
         Unproved::Unread(crate::ax::Unread::Gone) => {
             "one of the application's accessibility windows closed while it was read \
@@ -2393,10 +2401,78 @@ mod tests {
         );
     }
 
+    // A window matched before the cutoff proves nothing while the others are
+    // unread: one of them could be this window too, so the selection that found
+    // its match and then ran out of time binds nothing, and says the deadline
+    // came first. The match is the first window read here; the cutoff falls in
+    // that read, before the second.
+    #[test]
+    fn a_match_found_before_the_cutoff_binds_nothing_while_the_rest_are_unread() {
+        let bounds = at(0.0, 0.0, 800.0, 600.0);
+        let clock = Arc::new(StepClock {
+            ms: std::sync::atomic::AtomicU64::new(0),
+        });
+        let gate = Gate::new("boot-test".to_string(), clock.clone());
+        let recorder = scripted_app(&[
+            ("Window 20", ax_frame(bounds)),
+            ("Other", ax_frame(at(900.0, 0.0, 400.0, 300.0))),
+        ]);
+        recorder.window_ids_are(&[(0, 20), (1, 31)]);
+        recorder.costs_per_node(100, clock);
+        let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
+        let listed = window(20, 200, bounds);
+
+        let before = ax.messages();
+        let (binding, bound) = bind_accessibility(&ax, &listed, &gate, Some(gate.now_ms() + 50));
+        assert_eq!(binding, AxBinding::Unavailable);
+        assert!(bound.is_none());
+        assert_eq!(
+            ax.messages() - before,
+            2,
+            "the list, then the matching window: the second is never asked"
+        );
+
+        let refused = accessible(&ax, &listed, &gate, Some(gate.now_ms() + 50))
+            .expect_err("the deadline came before the second window");
+        let detail = refused.detail.unwrap_or_default();
+        assert!(detail.contains("deadline"), "{detail}");
+    }
+
+    // A request already due when its selection starts sends nothing to the
+    // application at all, not even the read of its window list, which can wait
+    // up to the accessibility timeout on an application that does not answer.
+    #[test]
+    fn a_request_already_due_asks_the_application_for_nothing() {
+        let bounds = at(0.0, 0.0, 800.0, 600.0);
+        let gate = Gate::new(
+            "boot-test".to_string(),
+            Arc::new(StepClock {
+                ms: std::sync::atomic::AtomicU64::new(1_000),
+            }),
+        );
+        let recorder = scripted_app(&[("Window 20", ax_frame(bounds))]);
+        recorder.window_ids_are(&[(0, 20)]);
+        let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
+        let listed = window(20, 200, bounds);
+
+        let before = ax.messages();
+        let refused =
+            accessible(&ax, &listed, &gate, Some(gate.now_ms())).expect_err("already due");
+        assert_eq!(ax.messages() - before, 0, "not even the window list");
+        assert_eq!(refused.code, "ax_binding_unavailable");
+        let detail = refused.detail.unwrap_or_default();
+        assert!(detail.contains("deadline"), "{detail}");
+
+        let (binding, _bound) = bind_accessibility(&ax, &listed, &gate, Some(gate.now_ms()));
+        assert_eq!(binding, AxBinding::Unavailable);
+        assert_eq!(ax.messages() - before, 0, "nor for a visual binding");
+    }
+
     // A semantic selection that proves no accessibility window says why: an
     // application still starting or without the grant, one that is busy, one whose
-    // window closed meanwhile. None of them is told to bind the mode that captures;
-    // only an application whose windows all answered, and none is this one, is.
+    // window closed meanwhile, one whose accessibility window names no window.
+    // Only that last is told to bind the mode that captures, which works there;
+    // the others are told what to wait for.
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_semantic_selection_says_why_no_accessibility_window_was_proved() {
@@ -2408,17 +2484,19 @@ mod tests {
             app
         };
 
-        for (app, said) in [
-            (scripted_app(&[]), "Accessibility grant may be missing"),
+        for (app, said, to_visual) in [
+            (
+                scripted_app(&[]),
+                "Accessibility grant may be missing",
+                false,
+            ),
             (
                 unread(crate::ax::Unread::NoAnswer),
                 "did not answer in time",
+                false,
             ),
-            (
-                unread(crate::ax::Unread::Refused),
-                "Accessibility grant may be missing",
-            ),
-            (unread(crate::ax::Unread::Gone), "closed"),
+            (unread(crate::ax::Unread::Gone), "closed", false),
+            (unread(crate::ax::Unread::Refused), "names no window", true),
         ] {
             let ax: Rc<dyn crate::ax::Ax> = app;
             let launcher = crate::indicator::Scripted::new();
@@ -2428,7 +2506,11 @@ mod tests {
             assert_eq!(refused.code, "ax_binding_unavailable", "{said}");
             let detail = refused.detail.unwrap_or_default();
             assert!(detail.contains(said), "{detail}");
-            assert!(!detail.contains("mode visual"), "{said}: {detail}");
+            assert_eq!(
+                detail.contains("mode visual"),
+                to_visual,
+                "{said}: {detail}"
+            );
             assert_eq!(launcher.spawns(), 0, "{said}: no badge");
         }
     }

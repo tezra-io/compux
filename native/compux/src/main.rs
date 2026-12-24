@@ -13446,6 +13446,37 @@ mod tests {
         assert_eq!(cut["identity"], Value::Null, "{cut}");
     }
 
+    // A semantic selection matches its accessibility window before it reads the
+    // process's identity: one that proves none is refused with the identity never
+    // asked for, so a process whose signature read never returns costs it nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_selection_that_proves_no_window_never_asks_for_its_identity() {
+        let mut session = Semantic::new();
+        session.app.window_ids_are(&[(0, 99)]);
+        let reading = app_identity::Scripted::stuck_on(Vec::new(), vec![SEMANTIC_PID]);
+        session.worker.identities =
+            app_identity::Reader::within(reading.clone(), Duration::from_secs(10));
+        session.gate = Gate::new("boot-1".to_string(), StepClock::new());
+
+        let refused = session.serve(json!({
+            "action": "select_target", "window_id": 20, "mode": "semantic", "deadline_ms": 300
+        }));
+        reading.release();
+
+        assert_eq!(
+            refused["error"],
+            json!("ax_binding_unavailable"),
+            "{refused}"
+        );
+        assert_eq!(
+            reading.asked(),
+            Vec::<i32>::new(),
+            "the identity is never asked"
+        );
+        assert!(session.worker.target.is_none());
+    }
+
     // A listing waits for its rows' identities only until the request's
     // deadline: one already due lists them with none rather than answer late.
     // Both listings read their identities in `with_identities`, so the visual one,
