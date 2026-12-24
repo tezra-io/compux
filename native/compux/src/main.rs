@@ -2382,26 +2382,28 @@ fn select_semantic(
     names_no_display(&request.body)?;
 
     let (generation, id) = next_binding(worker);
-    let target = target::select_semantic(
-        window_id,
-        generation,
-        id,
-        gate,
-        target::Selecting {
-            windows: &worker.windows,
-            ax: &worker.ax,
-            identities: &worker.identities,
-            cutoff_ms: worker.cutoff_ms,
-            launcher: &worker.launcher,
-            emitter,
-        },
-    )?;
+    let target =
+        target::select_semantic(window_id, generation, id, gate, selecting(worker, emitter))?;
 
     let mut payload = target::selected_payload(&target);
     worker.target = Some(target);
     note_target(&mut payload, worker, true)?;
 
     Ok(payload)
+}
+
+/// What either mode's selection is made with: this worker's window server,
+/// accessibility, identity reader and badge, and the request's cutoff, so neither
+/// waits for an identity past the request's deadline.
+fn selecting<'a>(worker: &'a Worker, emitter: &'a capture::Emitter) -> target::Selecting<'a> {
+    target::Selecting {
+        windows: &worker.windows,
+        ax: &worker.ax,
+        identities: &worker.identities,
+        cutoff_ms: worker.cutoff_ms,
+        launcher: &worker.launcher,
+        emitter,
+    }
 }
 
 /// The refusal of a semantic binding, or a listing for one, on X11: the one
@@ -2444,14 +2446,7 @@ fn select_visual(
         generation,
         id,
         gate,
-        target::Selecting {
-            windows: &worker.windows,
-            ax: &worker.ax,
-            identities: &worker.identities,
-            cutoff_ms: worker.cutoff_ms,
-            launcher: &worker.launcher,
-            emitter,
-        },
+        selecting(worker, emitter),
         target::Capturing {
             stream: new_window_stream(gate, &worker.pixels),
             display_id: display.id,
@@ -5466,7 +5461,7 @@ fn windows(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<
     let full = Region::full(&geom);
     let mut listed = window_entries(&geom, &full, listed_windows(worker)?)?;
     listed.truncate(MAX_WINDOWS);
-    let listed = with_identities(listed, &worker.identities, gate, worker.cutoff_ms)?;
+    let listed = with_identities(listed, gate, worker)?;
 
     let mut payload = json!({ "ok": true, "windows": listed });
     let observation = worker.observations.mint(observation::Minting {
@@ -5522,7 +5517,7 @@ fn semantic_windows(req: &Value, gate: &Gate, worker: &Worker) -> Result<Value, 
         })
         .collect();
 
-    let listed = with_identities(rows, &worker.identities, gate, worker.cutoff_ms)?;
+    let listed = with_identities(rows, gate, worker)?;
     Ok(json!({ "ok": true, "windows": listed }))
 }
 
@@ -5597,16 +5592,17 @@ struct Row {
 
 /// The rows as the wire lists them, each with the identity of the process that
 /// owns its window (PROTOCOL.md §10): each process read once, and `null` for a
-/// window that names no process or whose process proved nothing. The wait ends
-/// with the request's deadline, and a Stop ends the listing.
-fn with_identities(
-    rows: Vec<Row>,
-    identities: &app_identity::Reader,
-    gate: &Gate,
-    cutoff_ms: Option<u64>,
-) -> Result<Vec<Value>, Failure> {
-    let proved = identities
-        .each(rows.iter().filter_map(|row| row.pid), gate, cutoff_ms)
+/// window that names no process or whose process proved nothing. Read through
+/// this worker's reader, and the wait ends with the request's deadline, its
+/// cutoff; a Stop ends the listing.
+fn with_identities(rows: Vec<Row>, gate: &Gate, worker: &Worker) -> Result<Vec<Value>, Failure> {
+    let proved = worker
+        .identities
+        .each(
+            rows.iter().filter_map(|row| row.pid),
+            gate,
+            worker.cutoff_ms,
+        )
         .map_err(barred)?;
     Ok(rows
         .into_iter()
@@ -7051,7 +7047,10 @@ mod tests {
     fn every_window_row_carries_the_identity_of_the_process_that_owns_it() {
         let signatures =
             app_identity::Scripted::new(vec![(100, app_identity::signed("com.example.notes"))]);
-        let identities = app_identity::Reader::within(signatures.clone(), Duration::from_secs(10));
+        let gate = idle_gate();
+        let mut worker = idle_worker(&gate);
+        worker.identities =
+            app_identity::Reader::within(signatures.clone(), Duration::from_secs(10));
         let row = |pid: Option<i32>, id: u32| Row {
             pid,
             entry: json!({ "id": id }),
@@ -7064,9 +7063,8 @@ mod tests {
                 row(Some(100), 3),
                 row(None, 4),
             ],
-            &identities,
-            &idle_gate(),
-            None,
+            &gate,
+            &worker,
         )
         .expect("nothing stopped the listing");
 
@@ -7091,8 +7089,10 @@ mod tests {
     #[test]
     fn a_stop_ends_a_listing_that_waits_for_identities() {
         let signatures = app_identity::Scripted::stuck_on(Vec::new(), vec![100]);
-        let identities = app_identity::Reader::within(signatures.clone(), Duration::from_secs(10));
         let gate = idle_gate();
+        let mut worker = idle_worker(&gate);
+        worker.identities =
+            app_identity::Reader::within(signatures.clone(), Duration::from_secs(10));
         gate.control(wire::ControlAction::Pause, None);
 
         let refused = with_identities(
@@ -7100,9 +7100,8 @@ mod tests {
                 pid: Some(100),
                 entry: json!({ "id": 1 }),
             }],
-            &identities,
             &gate,
-            None,
+            &worker,
         )
         .expect_err("a Stop ends it");
 
@@ -13316,6 +13315,67 @@ mod tests {
         }));
         assert_eq!(selected["ok"], json!(true), "{selected}");
         assert_eq!(session.pictures(), (0, 0, 0));
+    }
+
+    /// Window 20's process proves an identity, read at once: whatever a request
+    /// reports of it is cut short only by the request's own deadline.
+    #[cfg(target_os = "macos")]
+    fn identified(session: &mut Semantic) {
+        session.worker.identities = app_identity::Reader::within(
+            app_identity::Scripted::new(vec![(
+                SEMANTIC_PID,
+                app_identity::signed("com.example.app"),
+            )]),
+            Duration::from_secs(10),
+        );
+    }
+
+    // A selection waits for its process's identity only until the request's
+    // deadline: one already due binds with no identity rather than answer late.
+    // Both modes build their selection in `selecting`, so the visual one, which
+    // no test can start without ScreenCaptureKit, keeps the same cutoff.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_selection_waits_for_its_identity_only_until_its_deadline() {
+        let mut session = Semantic::new();
+        identified(&mut session);
+        let select = json!({"action": "select_target", "window_id": 20, "mode": "semantic"});
+        let proved = session.serve(select.clone());
+        assert_eq!(
+            proved["identity"]["bundle_id"],
+            json!("com.example.app"),
+            "{proved}"
+        );
+
+        let mut due = select;
+        due["deadline_ms"] = json!(1);
+        let cut = session.serve(due);
+        assert_eq!(cut["ok"], json!(true), "{cut}");
+        assert_eq!(cut["identity"], Value::Null, "{cut}");
+    }
+
+    // A listing waits for its rows' identities only until the request's
+    // deadline: one already due lists them with none rather than answer late.
+    // Both listings read their identities in `with_identities`, so the visual one,
+    // which reads the real window list, keeps the same cutoff.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_listing_waits_for_its_identities_only_until_its_deadline() {
+        let mut session = Semantic::new();
+        identified(&mut session);
+        let list = json!({"action": "windows", "mode": "semantic"});
+        let proved = session.serve(list.clone());
+        assert_eq!(
+            proved["windows"][0]["identity"]["bundle_id"],
+            json!("com.example.app"),
+            "{proved}"
+        );
+
+        let mut due = list;
+        due["deadline_ms"] = json!(1);
+        let cut = session.serve(due);
+        assert_eq!(cut["windows"][0]["id"], json!(20), "{cut}");
+        assert_eq!(cut["windows"][0]["identity"], Value::Null, "{cut}");
     }
 
     // A window server that will not list its windows is said as the visual listing
