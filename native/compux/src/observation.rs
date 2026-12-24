@@ -148,6 +148,9 @@ pub enum Refusal {
     Stale,
     /// The point is not inside the image it names.
     OutsidePoint { x: f64, y: f64, w: u32, h: u32 },
+    /// A listing made under this semantic binding, named by a request that does
+    /// not name the binding too.
+    OtherBinding { binding: String },
 }
 
 impl Refusal {
@@ -157,6 +160,7 @@ impl Refusal {
             Refusal::Expired => "expired_observation",
             Refusal::Stale => "stale_observation",
             Refusal::OutsidePoint { .. } => "point_outside_observation",
+            Refusal::OtherBinding { .. } => "stale_element",
         }
     }
 
@@ -178,6 +182,11 @@ impl Refusal {
             Refusal::OutsidePoint { x, y, w, h } => format!(
                 "({x}, {y}) is not inside that image, which is {w}x{h} pixels; the point may \
                  have been read from a different image"
+            ),
+            Refusal::OtherBinding { binding } => format!(
+                "that listing was made under the semantic binding {binding}, so only a request \
+                 naming target_id {binding} may use it, and nothing was sent: list the window \
+                 again under the binding this request names"
             ),
         }
     }
@@ -277,11 +286,15 @@ impl Observations {
         self.entries.clear();
     }
 
-    /// The observation an action named, or why it cannot be used. An id the table
-    /// has never held and one it has dropped answer the same way: the model's next
-    /// move is the same, and pretending to remember which is which would need an
-    /// unbounded list of ids.
-    pub fn resolve(&self, id: &str) -> Result<&Observation, Refusal> {
+    /// The observation an action named, for the `target_id` that action names, or
+    /// why it cannot be used: the one path to an observation. An id the table has
+    /// never held and one it has dropped answer the same way: the model's next move
+    /// is the same, and pretending to remember which is which would need an
+    /// unbounded list of ids. A listing made under a semantic binding serves only a
+    /// request naming that binding: its references are reached through the
+    /// accessibility API alone, a request naming no binding would act at the
+    /// display, and one naming the window bound again was never shown them.
+    pub fn resolve(&self, id: &str, target_id: Option<&str>) -> Result<&Observation, Refusal> {
         let observation = self
             .entries
             .iter()
@@ -292,11 +305,15 @@ impl Observations {
             .clock
             .now_ms()
             .saturating_sub(observation.captured_at_ms());
+        if age >= TTL_MS {
+            return Err(Refusal::Expired);
+        }
 
-        if age < TTL_MS {
-            Ok(observation)
-        } else {
-            Err(Refusal::Expired)
+        match observation.semantic_target_id.as_deref() {
+            Some(binding) if target_id != Some(binding) => Err(Refusal::OtherBinding {
+                binding: binding.to_string(),
+            }),
+            Some(_) | None => Ok(observation),
         }
     }
 }
@@ -414,6 +431,15 @@ mod tests {
         kind: Kind,
         elements: Option<Rc<Elements>>,
     ) -> Observation {
+        mint_under(table, kind, elements, None)
+    }
+
+    fn mint_under(
+        table: &mut Observations,
+        kind: Kind,
+        elements: Option<Rc<Elements>>,
+        semantic_target_id: Option<&str>,
+    ) -> Observation {
         let geometry = geometry();
         let region = Region::full(&geometry);
         table.mint(Minting {
@@ -425,7 +451,7 @@ mod tests {
             sent: (1366, 887),
             elements,
             view_hash: None,
-            semantic_target_id: None,
+            semantic_target_id: semantic_target_id.map(str::to_string),
         })
     }
 
@@ -489,7 +515,7 @@ mod tests {
             prefix,
             "two boots must not share a prefix"
         );
-        assert_eq!(successor.resolve(&first.id), Err(Refusal::Unknown));
+        assert_eq!(successor.resolve(&first.id, None), Err(Refusal::Unknown));
     }
 
     #[test]
@@ -510,11 +536,14 @@ mod tests {
         let first = mint(&mut table, Kind::Image);
         let second = mint(&mut table, Kind::Image);
         mint(&mut table, Kind::Image);
-        assert!(table.resolve(&first.id).is_ok());
+        assert!(table.resolve(&first.id, None).is_ok());
 
         mint(&mut table, Kind::Image);
-        assert_eq!(table.resolve(&first.id), Err(Refusal::Unknown));
-        assert!(table.resolve(&second.id).is_ok(), "the newer three stay");
+        assert_eq!(table.resolve(&first.id, None), Err(Refusal::Unknown));
+        assert!(
+            table.resolve(&second.id, None).is_ok(),
+            "the newer three stay"
+        );
     }
 
     #[test]
@@ -524,10 +553,34 @@ mod tests {
         let observation = mint(&mut table, Kind::Image);
 
         clock.advance(TTL_MS - 1);
-        assert!(table.resolve(&observation.id).is_ok(), "just inside");
+        assert!(table.resolve(&observation.id, None).is_ok(), "just inside");
 
         clock.advance(1);
-        assert_eq!(table.resolve(&observation.id), Err(Refusal::Expired));
+        assert_eq!(table.resolve(&observation.id, None), Err(Refusal::Expired));
+    }
+
+    // A listing made under a semantic binding is that binding's alone: the table
+    // hands it only to a request naming the same target_id, and refuses one that
+    // names none or another as stale_element. Anything else is held for whoever
+    // names it.
+    #[test]
+    fn a_semantic_listing_resolves_only_for_the_binding_it_was_listed_under() {
+        let clock = TestClock::new();
+        let mut table = table(&clock);
+        let listing = mint_under(&mut table, Kind::Semantic, None, Some("t1"));
+        let image = mint(&mut table, Kind::Image);
+
+        assert!(table.resolve(&listing.id, Some("t1")).is_ok());
+        for named in [None, Some("t2")] {
+            let refused = table
+                .resolve(&listing.id, named)
+                .expect_err("not its binding");
+            assert_eq!(refused.code(), "stale_element", "{named:?}");
+            assert!(refused.detail().contains("target_id t1"), "{named:?}");
+        }
+        for named in [None, Some("t1"), Some("t2")] {
+            assert!(table.resolve(&image.id, named).is_ok(), "{named:?}");
+        }
     }
 
     #[test]
@@ -535,7 +588,7 @@ mod tests {
         let clock = TestClock::new();
         let table = table(&clock);
 
-        assert_eq!(table.resolve("nope-1"), Err(Refusal::Unknown));
+        assert_eq!(table.resolve("nope-1", None), Err(Refusal::Unknown));
         assert_eq!(Refusal::Unknown.code(), "unknown_observation");
         assert!(Refusal::Unknown.detail().contains("fresh screenshot"));
         assert!(Refusal::Expired.detail().contains("30 seconds"));
@@ -644,11 +697,11 @@ mod tests {
         // The id only, not the copy the mint answered with: an action still
         // holding one keeps its references alive, which the test below is about.
         let id = mint_with(&mut table, Kind::Semantic, Some(listed(&ax))).id;
-        assert!(table.resolve(&id).is_ok());
+        assert!(table.resolve(&id, None).is_ok());
 
         table.clear();
 
-        assert_eq!(table.resolve(&id), Err(Refusal::Unknown));
+        assert_eq!(table.resolve(&id, None), Err(Refusal::Unknown));
         assert_eq!(ax.counts(), (3, 3, 0));
     }
 
@@ -679,7 +732,10 @@ mod tests {
         let ax = recorder();
 
         let listed_in = mint_with(&mut table, Kind::Semantic, Some(listed(&ax)));
-        let in_flight = table.resolve(&listed_in.id).expect("just minted").clone();
+        let in_flight = table
+            .resolve(&listed_in.id, None)
+            .expect("just minted")
+            .clone();
 
         for _ in 0..3 {
             mint(&mut table, Kind::Image);

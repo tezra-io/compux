@@ -979,11 +979,8 @@ fn observed(request: &wire::Request, worker: &Worker) -> Result<Observation, Fai
     Ok(observation)
 }
 
-/// The observation a request names, when it names one, and the one path to it:
-/// held and not expired, and — for a listing made under a semantic binding — named
-/// by a request that names that binding too. Its references are reached through
-/// the accessibility API alone; a request naming no binding would act at the
-/// display, and one naming the window bound again was never shown them.
+/// The observation a request names, when it names one, resolved for the
+/// `target_id` it names ([`Observations::resolve`]).
 fn observation_named<'a>(
     request: &wire::Request,
     worker: &'a Worker,
@@ -991,19 +988,11 @@ fn observation_named<'a>(
     let Some(id) = request.observation_id.as_deref() else {
         return Ok(None);
     };
-    let observation = worker.observations.resolve(id).map_err(refused)?;
-
-    match observation.semantic_target_id.as_deref() {
-        Some(binding) if request.target_id.as_deref() != Some(binding) => Err(Failure::new(
-            "stale_element",
-            format!(
-                "that listing was made under the semantic binding {binding}, so only a request \
-                 naming target_id {binding} may use it, and nothing was sent: list the window \
-                 again under the binding this request names"
-            ),
-        )),
-        Some(_) | None => Ok(Some(observation)),
-    }
+    worker
+        .observations
+        .resolve(id, request.target_id.as_deref())
+        .map(Some)
+        .map_err(refused)
 }
 
 /// A point the model read off that image, mapped to the global logical point enigo
@@ -9654,7 +9643,7 @@ mod tests {
             );
         }
         let id = listed["observation_id"].as_str().expect("an observation");
-        let observation = worker.observations.resolve(id).expect("held").clone();
+        let observation = worker.observations.resolve(id, None).expect("held").clone();
 
         let mut click = at_element("left_click", &observation, "e1");
         click.element_ref = None;
@@ -10322,7 +10311,7 @@ mod tests {
             .to_string();
         Ok(worker
             .observations
-            .resolve(&id)
+            .resolve(&id, None)
             .expect("just minted")
             .clone())
     }
