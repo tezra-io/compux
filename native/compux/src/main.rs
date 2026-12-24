@@ -13412,9 +13412,12 @@ mod tests {
     }
 
     // A selection waits for its process's identity only until the request's
-    // deadline: one already due binds with no identity rather than answer late.
-    // Both modes build their selection in `selecting`, so the visual one, which
-    // no test can start without ScreenCaptureKit, keeps the same cutoff.
+    // deadline: an identity still being read then binds with none rather than
+    // answer late. The accessibility window is matched first, while the deadline
+    // is ahead, and the gate's clock stands still here, so only the identity's own
+    // wait (the 50 ms the deadline leaves) runs out. Both modes build their
+    // selection in `selecting`, so the visual one, which no test can start without
+    // ScreenCaptureKit, keeps the same cutoff.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_selection_waits_for_its_identity_only_until_its_deadline() {
@@ -13428,9 +13431,15 @@ mod tests {
             "{proved}"
         );
 
+        let reading = app_identity::Scripted::stuck_on(Vec::new(), vec![SEMANTIC_PID]);
+        session.worker.identities =
+            app_identity::Reader::within(reading.clone(), Duration::from_secs(10));
+        session.gate = Gate::new("boot-1".to_string(), StepClock::new());
         let mut due = select;
-        due["deadline_ms"] = json!(1);
+        due["deadline_ms"] = json!(300);
         let cut = session.serve(due);
+        reading.release();
+
         assert_eq!(cut["ok"], json!(true), "{cut}");
         assert_eq!(cut["identity"], Value::Null, "{cut}");
     }

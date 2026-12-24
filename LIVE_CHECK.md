@@ -3352,8 +3352,8 @@ For each, write down one row: the application, and what the selection answered.
   the window. Its `elements` rows carry no `x`, `y` or `bounds`, and every control
   you can see is listed.
 * **Refused** is `ax_binding_unavailable`, nothing bound and no badge. Copy its
-  `detail` into the row: it says whether no accessibility window matched or
-  several did.
+  `detail` into the row: it says why, whether no accessibility window matched,
+  several did, or the application listed none, refused or did not answer.
 
 The `windows` listing itself has no `region` on any row and no `observation_id`.
 At no point in this step, or any later one, may macOS show its screen-recording

@@ -557,7 +557,8 @@ pub fn select_visual(
     let geometry = transform(&first, &window.bounds)?;
 
     let identity = identity_of(&found, gate, &selecting)?;
-    let (ax_binding, ax_window) = bind_accessibility(selecting.ax, window);
+    let (ax_binding, ax_window) =
+        bind_accessibility(selecting.ax, window, gate, selecting.cutoff_ms);
     let held = Held {
         identity,
         ax_binding,
@@ -589,9 +590,10 @@ pub fn select_visual(
 /// Every proof a visual binding makes of whose window it is, and none of its
 /// pictures: nothing is captured, no stream is started, and nothing is measured,
 /// so what is bound has no coordinates at all. Its accessibility window is the
-/// whole of it here rather than the part it can do without, so a window none of
-/// the application's accessibility windows can be matched to is refused before
-/// the badge goes up.
+/// whole of it here rather than the part it can do without, so it is matched
+/// first, while the request's deadline is still ahead, and a window none of the
+/// application's accessibility windows is proved to be is refused before the
+/// identity is waited for or the badge goes up.
 pub fn select_semantic(
     window_id: u32,
     generation: u64,
@@ -600,11 +602,12 @@ pub fn select_semantic(
     selecting: Selecting<'_>,
 ) -> Result<Target, Failure> {
     let found = found(window_id, selecting.windows, selecting.ax)?;
+    let ax_window = accessible(selecting.ax, &found.window, gate, selecting.cutoff_ms)?;
     let identity = identity_of(&found, gate, &selecting)?;
     let held = Held {
         identity,
         ax_binding: AxBinding::Bound,
-        ax_window: Some(accessible(selecting.ax, &found.window)?),
+        ax_window: Some(ax_window),
     };
 
     bind(
@@ -837,8 +840,73 @@ fn first_frame(frames: &Rc<TargetFrames>, gate: &Gate) -> Result<WindowFrame, Fa
     }
 }
 
+/// What the application's accessibility windows came to, matched against one
+/// window-server window.
+enum Matched {
+    /// Exactly one is it.
+    One(crate::ax::Retained),
+    /// More than one is.
+    Several,
+    /// None was proved to be it, for this reason.
+    None(Unproved),
+}
+
+/// Why no accessibility window was proved to be the window named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unproved {
+    /// This macOS has no `_AXUIElementGetWindow`, so no window is tied to one.
+    NoWindowIds,
+    /// The application listed no accessibility windows: the grant is missing, or
+    /// the application is still starting or not answering.
+    NoWindows,
+    /// Every one answered, and none is it.
+    NoneIsIt,
+    /// One answered nothing, for this reason, and none of the others is it.
+    Unread(crate::ax::Unread),
+    /// The request's deadline came before every one was read.
+    Deadline,
+}
+
+/// The application's accessibility windows matched against this window
+/// ([`matches_window`]), one read each, and none started once the request's
+/// cutoff (on the gate's clock) has passed: what is left unread proves nothing.
+fn match_accessibility(
+    ax: &Rc<dyn crate::ax::Ax>,
+    window: &WindowFacts,
+    gate: &Gate,
+    cutoff_ms: Option<u64>,
+) -> Matched {
+    if !ties_windows(ax.as_ref()) {
+        return Matched::None(Unproved::NoWindowIds);
+    }
+    let windows = crate::ax::application_windows(ax, window.pid);
+    if windows.is_empty() {
+        return Matched::None(Unproved::NoWindows);
+    }
+
+    let mut matching = Vec::new();
+    let mut unproved = Unproved::NoneIsIt;
+    for candidate in windows {
+        if cutoff_ms.is_some_and(|cutoff| gate.now_ms() >= cutoff) {
+            return Matched::None(Unproved::Deadline);
+        }
+        match matches_window(ax, candidate.handle(), window) {
+            Ok(true) => matching.push(candidate),
+            Ok(false) => {}
+            Err(why) if unproved == Unproved::NoneIsIt => unproved = Unproved::Unread(why),
+            Err(_later) => {}
+        }
+    }
+
+    match (matching.pop(), matching.is_empty()) {
+        (Some(one), true) => Matched::One(one),
+        (Some(_one), false) => Matched::Several,
+        (None, _) => Matched::None(unproved),
+    }
+}
+
 /// The application's accessibility window that IS this window, when exactly one of
-/// them is ([`matches_window`]).
+/// them is, for a visual binding, which is still made without one.
 ///
 /// Only an exact count of one. Two that both match is `ambiguous`, and an ambiguous
 /// binding offers no `ax`: pressing a control by name in the wrong one of two
@@ -846,59 +914,103 @@ fn first_frame(frames: &Rc<TargetFrames>, gate: &Gate) -> Result<WindowFrame, Fa
 fn bind_accessibility(
     ax: &Rc<dyn crate::ax::Ax>,
     window: &WindowFacts,
+    gate: &Gate,
+    cutoff_ms: Option<u64>,
 ) -> (AxBinding, Option<crate::ax::Retained>) {
-    let windows = crate::ax::application_windows(ax, window.pid);
-    if windows.is_empty() {
-        return (AxBinding::Unavailable, None);
-    }
-
-    let mut matching: Vec<crate::ax::Retained> = windows
-        .into_iter()
-        .filter(|candidate| matches_window(ax, candidate.handle(), window))
-        .collect();
-
-    match matching.len() {
-        1 => (AxBinding::Bound, matching.pop()),
-        0 => (AxBinding::Unavailable, None),
-        _several => (AxBinding::Ambiguous, None),
+    match match_accessibility(ax, window, gate, cutoff_ms) {
+        Matched::One(bound) => (AxBinding::Bound, Some(bound)),
+        Matched::Several => (AxBinding::Ambiguous, None),
+        Matched::None(_why) => (AxBinding::Unavailable, None),
     }
 }
 
 /// The accessibility window a semantic binding is made through: exactly one of the
 /// application's, as above, or no binding. A semantic binding is nothing but its
-/// controls, so `ambiguous` and `unavailable` are both refused, each by name.
+/// controls, so anything else is refused, and says why: only a window that no
+/// accessibility window is, of an application that answered for every one, is
+/// sent to the mode that captures.
 fn accessible(
     ax: &Rc<dyn crate::ax::Ax>,
     window: &WindowFacts,
+    gate: &Gate,
+    cutoff_ms: Option<u64>,
 ) -> Result<crate::ax::Retained, Failure> {
-    match bind_accessibility(ax, window) {
-        (AxBinding::Bound, Some(bound)) => Ok(bound),
-        (binding, _none) => Err(Failure::new(
-            "ax_binding_unavailable",
-            format!(
-                "{} — {}: no one accessibility window of the application could be matched to it \
-                 ({}), so it cannot be worked in by its controls; select it with mode visual",
-                window.app,
-                window.title,
-                binding.as_str()
-            ),
-        )),
+    let why = match match_accessibility(ax, window, gate, cutoff_ms) {
+        Matched::One(bound) => return Ok(bound),
+        Matched::Several => {
+            "more than one of the application's accessibility windows names it (ambiguous), so \
+             a control named in it would be a guess; select it with mode visual"
+        }
+        Matched::None(why) => unproved_detail(why),
+    };
+    Err(Failure::new(
+        "ax_binding_unavailable",
+        format!("{} — {}: {why}", window.app, window.title),
+    ))
+}
+
+/// Why a semantic selection proved no accessibility window, and what to do.
+fn unproved_detail(why: Unproved) -> &'static str {
+    match why {
+        Unproved::NoWindowIds => {
+            "this macOS has no _AXUIElementGetWindow, which names the window an accessibility \
+             window is (unavailable); select it with mode visual"
+        }
+        Unproved::NoWindows => {
+            "the application listed no accessibility windows (unavailable): the Accessibility \
+             grant may be missing, or the application is still starting or not answering; \
+             select it again once it answers"
+        }
+        Unproved::NoneIsIt => {
+            "none of the application's accessibility windows names it (unavailable), so it \
+             cannot be worked in by its controls; select it with mode visual"
+        }
+        Unproved::Unread(crate::ax::Unread::NoAnswer) => {
+            "one of the application's accessibility windows did not answer in time \
+             (unavailable): the application is busy or not responding; select it again once it \
+             answers"
+        }
+        Unproved::Unread(crate::ax::Unread::Refused) => {
+            "one of the application's accessibility windows refused to say which window it is \
+             (unavailable): the Accessibility grant may be missing or withdrawn"
+        }
+        Unproved::Unread(crate::ax::Unread::Gone) => {
+            "one of the application's accessibility windows closed while it was read \
+             (unavailable); take `windows` and select again"
+        }
+        Unproved::Deadline => {
+            "the request's deadline came before the application's accessibility windows were \
+             all read (unavailable); select it again with more time"
+        }
     }
+}
+
+/// Whether this platform ties an accessibility window to a window-server window
+/// at all: macOS only through `_AXUIElementGetWindow`, which a macOS update can
+/// remove, and then the application's windows are not even listed.
+#[cfg(not(target_os = "linux"))]
+fn ties_windows(ax: &dyn crate::ax::Ax) -> bool {
+    ax.reads_window_ids()
+}
+
+/// X11 ties them by title and frame, which need no private function.
+#[cfg(target_os = "linux")]
+fn ties_windows(_ax: &dyn crate::ax::Ax) -> bool {
+    true
 }
 
 /// Whether one of the application's accessibility windows is this window: on
 /// macOS, exactly when the window-server id it names (`_AXUIElementGetWindow`) is
 /// this window's. Two windows of one application at one frame and with no title
 /// are told apart by that alone, and no title is read, so a binding needs no
-/// Screen Recording. A window whose id is unread, for whatever reason, is not the
-/// one; a macOS without the function reads none, and binds no accessibility window.
+/// Screen Recording. An error is why its id is unread: it is then not the one.
 #[cfg(not(target_os = "linux"))]
 fn matches_window(
     ax: &Rc<dyn crate::ax::Ax>,
     handle: crate::ax::Handle,
     window: &WindowFacts,
-) -> bool {
-    ax.window_id(handle) == Ok(window.id)
+) -> Result<bool, crate::ax::Unread> {
+    ax.window_id(handle).map(|id| id == window.id)
 }
 
 /// On X11 by its title and its frame, exactly ([`AX_MATCH_TOLERANCE`]): AT-SPI
@@ -908,15 +1020,12 @@ fn matches_window(
     ax: &Rc<dyn crate::ax::Ax>,
     handle: crate::ax::Handle,
     window: &WindowFacts,
-) -> bool {
-    // A window that answers nothing it could be matched by is not the one.
-    let Ok(facts) = ax.facts(handle) else {
-        return false;
-    };
+) -> Result<bool, crate::ax::Unread> {
+    let facts = ax.facts(handle)?;
     let titled = facts.label.unwrap_or_default() == window.title;
     let placed = facts.frame.is_some_and(|frame| placed(frame, window));
 
-    titled && placed
+    Ok(titled && placed)
 }
 
 /// Whether an accessibility frame is this window's rectangle: its bounds, or its
@@ -1998,6 +2107,41 @@ mod tests {
         assert_eq!(front_is_target(&target, &elsewhere), Some(false));
     }
 
+    /// The match a selection with no deadline makes.
+    fn matched(
+        ax: &Rc<dyn crate::ax::Ax>,
+        window: &WindowFacts,
+    ) -> (AxBinding, Option<crate::ax::Retained>) {
+        let gate = Gate::new(
+            "boot-test".to_string(),
+            Arc::new(crate::gate::SystemClock::new()),
+        );
+        bind_accessibility(ax, window, &gate, None)
+    }
+
+    /// A clock a test moves: a scripted read moves it by what the read costs.
+    struct StepClock {
+        ms: std::sync::atomic::AtomicU64,
+    }
+
+    impl crate::gate::Clock for StepClock {
+        fn now_ms(&self) -> u64 {
+            self.ms.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn now_ns(&self) -> u128 {
+            u128::from(self.now_ms()) * 1_000_000
+        }
+
+        fn now_mach(&self) -> u64 {
+            self.now_ms() * 1_000_000
+        }
+
+        fn sleep(&self, ms: u64) {
+            self.ms.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// A scripted application whose windows are the controls at these indices.
     fn scripted_app(labels: &[(&str, crate::ax::Frame)]) -> Rc<crate::ax::Recorder> {
         let elements = labels
@@ -2032,7 +2176,7 @@ mod tests {
         recorder.window_ids_are(&[(0, 20), (1, 30)]);
         let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
 
-        let (binding, bound) = bind_accessibility(&ax, &window(20, 200, bounds));
+        let (binding, bound) = matched(&ax, &window(20, 200, bounds));
 
         assert_eq!(binding, AxBinding::Bound);
         assert!(bound.is_some());
@@ -2059,7 +2203,7 @@ mod tests {
         recorder.window_ids_are(&[(0, 20), (1, 20)]);
         let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
 
-        let (binding, bound) = bind_accessibility(&ax, &window(20, 200, bounds));
+        let (binding, bound) = matched(&ax, &window(20, 200, bounds));
 
         assert_eq!(binding, AxBinding::Ambiguous);
         assert!(bound.is_none());
@@ -2075,7 +2219,7 @@ mod tests {
         let recorder = scripted_app(&[("Window 20", ax_frame(at(40.0, 0.0, 800.0, 600.0)))]);
         let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
 
-        let (binding, bound) = bind_accessibility(&ax, &window(20, 200, bounds));
+        let (binding, bound) = matched(&ax, &window(20, 200, bounds));
 
         assert_eq!(binding, AxBinding::Unavailable);
         assert!(bound.is_none());
@@ -2101,7 +2245,7 @@ mod tests {
             ..window(20, 200, bounds)
         };
 
-        let (binding, bound) = bind_accessibility(&ax, &listed);
+        let (binding, bound) = matched(&ax, &listed);
 
         assert_eq!(binding, AxBinding::Bound);
         let bound = bound.expect("one window is bound");
@@ -2124,7 +2268,7 @@ mod tests {
         another.window_ids_are(&[(0, 21)]);
         let another_ax: Rc<dyn crate::ax::Ax> = another.clone();
         assert_eq!(
-            bind_accessibility(&another_ax, &window(20, 200, bounds)).0,
+            matched(&another_ax, &window(20, 200, bounds)).0,
             AxBinding::Unavailable,
             "another window's id"
         );
@@ -2137,7 +2281,7 @@ mod tests {
             let unread = scripted_app(&[("Window 20", ax_frame(bounds))]);
             unread.fails_window_id_for(0, why);
             let unread_ax: Rc<dyn crate::ax::Ax> = unread.clone();
-            let (binding, bound) = bind_accessibility(&unread_ax, &window(20, 200, bounds));
+            let (binding, bound) = matched(&unread_ax, &window(20, 200, bounds));
             assert_eq!(binding, AxBinding::Unavailable, "{why:?}");
             assert!(bound.is_none());
             assert_eq!(unread.counts().2, 0, "{why:?}: nothing held");
@@ -2155,11 +2299,103 @@ mod tests {
         recorder.reads_no_window_ids();
         let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
 
-        let (binding, bound) = bind_accessibility(&ax, &window(20, 200, bounds));
+        let before = ax.messages();
+        let (binding, bound) = matched(&ax, &window(20, 200, bounds));
 
         assert_eq!(binding, AxBinding::Unavailable);
         assert!(bound.is_none());
         assert_eq!(methods(wire::Mode::Visual, binding), vec!["foreground_hid"]);
+        assert_eq!(
+            ax.messages() - before,
+            0,
+            "not even the window list is asked for"
+        );
+    }
+
+    // A selection reads the application's windows only until the request's cutoff:
+    // none is asked once it has passed, and what was left unread proves nothing, so
+    // nothing is bound, and a semantic selection says the deadline came first. Each
+    // read here costs 100 ms, and the cutoff falls in the second.
+    #[test]
+    fn the_windows_are_read_only_until_the_requests_cutoff() {
+        let bounds = at(0.0, 0.0, 800.0, 600.0);
+        let clock = Arc::new(StepClock {
+            ms: std::sync::atomic::AtomicU64::new(0),
+        });
+        let gate = Gate::new("boot-test".to_string(), clock.clone());
+        let recorder = scripted_app(&[
+            ("Other", ax_frame(at(900.0, 0.0, 400.0, 300.0))),
+            ("Other", ax_frame(at(900.0, 400.0, 400.0, 300.0))),
+            ("Window 20", ax_frame(bounds)),
+        ]);
+        recorder.window_ids_are(&[(0, 30), (1, 31), (2, 20)]);
+        recorder.costs_per_node(100, clock);
+        let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
+        let listed = window(20, 200, bounds);
+
+        let before = ax.messages();
+        let (binding, bound) = bind_accessibility(&ax, &listed, &gate, Some(gate.now_ms() + 150));
+        assert_eq!(binding, AxBinding::Unavailable);
+        assert!(bound.is_none());
+        assert_eq!(
+            ax.messages() - before,
+            3,
+            "the list, then two windows: the third is never asked"
+        );
+
+        let refused = accessible(&ax, &listed, &gate, Some(gate.now_ms() + 150))
+            .expect_err("the deadline came first");
+        assert_eq!(refused.code, "ax_binding_unavailable");
+        let detail = refused.detail.unwrap_or_default();
+        assert!(detail.contains("deadline"), "{detail}");
+        assert!(!detail.contains("mode visual"), "{detail}");
+
+        let (binding, _bound) = bind_accessibility(&ax, &listed, &gate, None);
+        assert_eq!(
+            binding,
+            AxBinding::Bound,
+            "with no deadline the third is read"
+        );
+    }
+
+    // A semantic selection that proves no accessibility window says why: an
+    // application still starting or without the grant, one that is busy, one whose
+    // window closed meanwhile. None of them is told to bind the mode that captures;
+    // only an application whose windows all answered, and none is this one, is.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_semantic_selection_says_why_no_accessibility_window_was_proved() {
+        let bounds = at(0.0, 0.0, 800.0, 600.0);
+        let windows: Arc<dyn Windows> = WindowRecorder::new(vec![window(20, 200, bounds)]);
+        let unread = |why| {
+            let app = scripted_app(&[("Window 20", ax_frame(bounds))]);
+            app.fails_window_id_for(0, why);
+            app
+        };
+
+        for (app, said) in [
+            (scripted_app(&[]), "Accessibility grant may be missing"),
+            (
+                unread(crate::ax::Unread::NoAnswer),
+                "did not answer in time",
+            ),
+            (
+                unread(crate::ax::Unread::Refused),
+                "Accessibility grant may be missing",
+            ),
+            (unread(crate::ax::Unread::Gone), "closed"),
+        ] {
+            let ax: Rc<dyn crate::ax::Ax> = app;
+            let launcher = crate::indicator::Scripted::new();
+            let refused = select_semantic_in(20, &windows, &ax, &launcher)
+                .err()
+                .expect(said);
+            assert_eq!(refused.code, "ax_binding_unavailable", "{said}");
+            let detail = refused.detail.unwrap_or_default();
+            assert!(detail.contains(said), "{detail}");
+            assert!(!detail.contains("mode visual"), "{said}: {detail}");
+            assert_eq!(launcher.spawns(), 0, "{said}: no badge");
+        }
     }
 
     // On X11 a toolkit reports its window's frame at one of two rectangles: with
@@ -2177,19 +2413,12 @@ mod tests {
         for frame in [outer, inner] {
             let recorder = scripted_app(&[("Window 20", ax_frame(frame))]);
             let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
-            assert_eq!(
-                bind_accessibility(&ax, &listed).0,
-                AxBinding::Bound,
-                "{frame:?}"
-            );
+            assert_eq!(matched(&ax, &listed).0, AxBinding::Bound, "{frame:?}");
         }
 
         let off = scripted_app(&[("Window 20", ax_frame(at(1.0, 250.0, 980.0, 770.0)))]);
         let off_ax: Rc<dyn crate::ax::Ax> = off.clone();
-        assert_eq!(
-            bind_accessibility(&off_ax, &listed).0,
-            AxBinding::Unavailable
-        );
+        assert_eq!(matched(&off_ax, &listed).0, AxBinding::Unavailable);
     }
 
     // A surface in a window of its own is the bound window's when exactly one of

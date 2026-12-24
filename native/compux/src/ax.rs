@@ -1109,14 +1109,23 @@ mod mac {
     }
 
     impl Real {
+        /// Said once, on stderr, where the private function is missing: what the
+        /// handshake and a semantic refusal say is otherwise all anyone sees of it.
         pub fn new() -> Real {
+            let get_window = get_window();
+            if get_window.is_none() {
+                eprintln!(
+                    "compux: this macOS has no _AXUIElementGetWindow, so no window is bound \
+                     semantic and a visual binding has no accessibility window"
+                );
+            }
             Real {
                 registry: Mutex::default(),
                 messages: AtomicU64::new(0),
                 shape: names(&SHAPE),
                 states: names(&STATES),
                 states_on: names(&STATES_ON),
-                get_window: get_window(),
+                get_window,
             }
         }
 
@@ -3381,7 +3390,8 @@ impl Ax for Recorder {
         Ok(named == window)
     }
 
-    /// As the macOS reader: nothing is sent where the function is missing.
+    /// As the macOS reader: nothing is sent where the function is missing. A read
+    /// costs the node's `cost_ms`, as any read of it does.
     fn window_id(&self, handle: Handle) -> Result<u32, Unread> {
         let mut state = self.state();
         if state.no_window_ids {
@@ -3389,6 +3399,9 @@ impl Ax for Recorder {
         }
         state.messages += 1;
         let index = Recorder::node(&state, handle).ok_or(Unread::Gone)?;
+        if let Some(clock) = state.clock.clone() {
+            clock.sleep(state.elements[index].cost_ms);
+        }
         state
             .window_ids
             .get(&index)
