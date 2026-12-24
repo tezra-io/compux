@@ -549,23 +549,25 @@ no multiple of 100, or one an application keeps announcing changes to. It never 
   (`AXTitleChanged`, `AXFocusedWindowChanged`, `AXMainWindowChanged`, `AXWindowCreated`) and `menu_open`
   (`AXMenuOpened`). The watch changes when a wait looks, never what it answers. The first look comes before anything is
   subscribed to, so a wait whose condition already holds is answered by it and subscribes to nothing. Only when that
-  look finds it not holding does the wait subscribe, within its own time, which subscribing counts against: `waited_ms`
-  runs from the first look, so a watched wait that is not met reports its `timeout_ms`, subscribing included. The
-  second look comes 100 ms after the first began, as the poll's would, so a change made while the wait subscribed is
-  found no later than the poll would find it. It unsubscribes when the wait ends, however it ends, within 100 ms of
-  the 250 ms the reply keeps (below). Only once the application has taken every one of those notifications does the
+  look finds it not holding, and the wait is 200 ms or longer, does it subscribe, within its own time, which subscribing
+  counts against: `waited_ms` runs from the first look, so a watched wait that is not met reports its `timeout_ms`,
+  subscribing included. A shorter wait has at most one look after its first, at 100 ms, which no notification could
+  bring sooner, so it subscribes to nothing. The second look comes 100 ms after the first began, as the poll's would, or
+  as soon as subscribing ends when that took longer, so a change made while the wait subscribed is found no later than
+  the poll would find it, or right after subscribing. It unsubscribes when the wait ends, however it ends, within 100 ms
+  of the 250 ms the reply keeps (below). Only once the application has taken every one of those notifications does the
   wait look every 250 ms, and a notification brings the next look forward: to 100 ms after the last look began when it
   comes before then, where the poll would have looked, and else to 25 ms after it, so a burst is one look and no look
-  comes sooner than the poll's would have. The look after one a notification brought comes 100 ms after it, so what
-  an application makes readable a moment after it announces it is found then; that look neither moves the 250 ms,
-  which still counts from the look the notification brought, nor brings a look 100 ms after itself, so a burst costs
-  one look more than a quiet wait and a quiet wait costs none. 250 ms is how long a change the application failed to
-  announce waits at worst, and a state that nothing announces and that lasts 100 to 250 ms can fall between two looks
-  and be missed, where the poll would have seen it; a condition that stays held is never missed. A new description of
-  a window with no title, which is that window's label, is announced by nothing, so it is found 250 ms late at worst.
-  Under a binding, a menu that becomes the bound window's (opens inside it, or names it as its `AXWindow`) only after
-  the look its `AXMenuOpened` brought is found by a later look: the one 100 ms after that look, or the next one when it
-  becomes the window's later still. A notification is only a reason to look: only a look says the condition holds.
+  comes sooner than the poll's would have. The look after one a notification brought comes 100 ms after it, so what an
+  application makes readable a moment after it announces it is found then; that look neither moves the 250 ms, which
+  still counts from the look the notification brought, nor brings a look 100 ms after itself, so a burst costs one look
+  more than a quiet wait and a quiet wait costs none. 250 ms is how long a change the application failed to announce
+  waits at worst, and a state that nothing announces and that lasts 100 to 250 ms can fall between two looks and be
+  missed, where the poll would have seen it; a condition that stays held is never missed. A new description of a window
+  with no title, which is that window's label, is announced by nothing, so it is found 250 ms late at worst. Under a
+  binding, a menu that becomes the bound window's (opens inside it, or names it as its `AXWindow`) only after the look
+  its `AXMenuOpened` brought is found by a later look: the one 100 ms after that look, or the next one when it becomes
+  the window's later still. A notification is only a reason to look: only a look says the condition holds.
 
   An application that does not take one of the notifications, because it does not post or implement it, has quit, or is
   busy or still launching, leaves the wait looking every 100 ms exactly as a wait that subscribes to nothing; the helper

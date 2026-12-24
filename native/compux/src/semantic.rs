@@ -48,6 +48,11 @@ const TICK_MS: u64 = 250;
 /// the poll would have looked.
 const COALESCE_MS: u64 = 25;
 
+/// The shortest wait a watch can bring any look sooner in (M119). A shorter one
+/// has at most one look after its first, at the poll's mark, which no
+/// announcement can bring sooner, so it subscribes to nothing.
+const WATCHED_FROM_MS: u64 = 2 * POLL_MS;
+
 /// A condition's timeout when it names none, and the most it may name.
 pub const DEFAULT_UNTIL_MS: u64 = 5_000;
 pub const MAX_UNTIL_MS: u64 = 25_000;
@@ -1217,9 +1222,11 @@ pub struct Waited {
 /// The first look comes before anything is subscribed to: a condition that
 /// already holds is answered by it, and costs no watch at all. Only once that
 /// look has found it not holding is the watch made, by `subscribe`, given the
-/// wait's deadline, and the second look comes [`POLL_MS`] after the first began,
-/// as the poll's would, so a change made while the watch subscribed, which no
-/// announcement could bring, is found no later than the poll would find it.
+/// wait's deadline, and only when the wait is [`WATCHED_FROM_MS`] or longer. The
+/// second look comes [`POLL_MS`] after the first began, as the poll's would, or
+/// as soon as subscribing ends when that took longer, so a change made while the
+/// watch subscribed, which no announcement could bring, is found no later than
+/// the poll would find it, or right after subscribing.
 ///
 /// After that, between two looks it parks on the watch: the next look comes a
 /// tick after the last began, `TICK_MS` where the watch announces every change
@@ -1243,7 +1250,7 @@ pub fn wait(
     let started = gate.now_ms();
     let deadline = started.saturating_add(timeout_ms);
     let most = timeout_ms / POLL_MS + 1;
-    let mut subscribe = Some(subscribe);
+    let mut subscribe = (timeout_ms >= WATCHED_FROM_MS).then_some(subscribe);
     let mut watch: Box<dyn Watch> = Box::new(Unwatched);
     let mut rhythm = Rhythm::new();
     let mut heard = false;
@@ -1402,11 +1409,12 @@ pub fn held_before(
 ///
 /// A condition whose every change is announced ([`Condition::announced`]) has the
 /// application watched from just after its first look, when that look did not
-/// find it holding, until the wait ends, however it ends ([`wait`]). Subscribing
-/// is held to the wait's time, which it counts against: none left, and nothing is
-/// subscribed to. A system that cannot watch at all ends the wait after that first
-/// look, and says why. Any other condition subscribes to nothing, so no
-/// subscription can refuse it, and looks at the poll.
+/// find it holding and the wait is [`WATCHED_FROM_MS`] or longer, until the wait
+/// ends, however it ends ([`wait`]). Subscribing is held to the wait's time,
+/// which it counts against: none left, and nothing is subscribed to. A system
+/// that cannot watch at all ends the wait after that first look, and says why.
+/// Any other condition subscribes to nothing, so no subscription can refuse it,
+/// and looks at the poll.
 pub fn wait_until(
     gate: &Gate,
     at: &Looking<'_>,
@@ -3771,6 +3779,44 @@ mod tests {
         assert_eq!((waited.met, waited.looks), (true, 1), "the menu is open");
         let heard = heard.borrow();
         assert_eq!((heard.made, heard.messages), (0, 0));
+    }
+
+    // A wait with under 200 ms to run has at most one look after its first, at
+    // the poll's mark, which no announcement can bring sooner: it subscribes to
+    // nothing and looks as it would have watched. From 200 ms a look at the
+    // deadline can come sooner, and the wait watches.
+    #[test]
+    fn a_wait_too_short_for_an_announcement_to_help_subscribes_to_nothing() {
+        let short = |timeout_ms| {
+            let (recorder, ax) = platform(desktop());
+            let heard = announcing(&[]);
+            recorder.announces(&heard);
+            let (clock, gate) = clocked();
+            let (waited, _cut) = watched(
+                &ax,
+                app_scene(),
+                &waiting_for(title_has("Never"), timeout_ms),
+                &gate,
+            )
+            .expect("a wait");
+            let heard = heard.borrow();
+            (
+                waited.met,
+                waited.looks,
+                clock.now_ms(),
+                heard.made,
+                heard.messages,
+            )
+        };
+        for timeout_ms in [100, 150, 199] {
+            assert_eq!(short(timeout_ms), (false, 2, 100, 0, 0), "{timeout_ms} ms");
+        }
+        let (_, looks, ended, made, _) = short(200);
+        assert_eq!(
+            (looks, ended, made),
+            (3, 200, 1),
+            "200 ms is enough to watch"
+        );
     }
 
     // The watch subscribes after the first look, and the second comes at the
