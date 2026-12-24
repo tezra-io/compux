@@ -575,8 +575,10 @@ pub trait Ax {
     /// What one condition wait on this application parks on between its looks,
     /// subscribed to what `needs` names before it is returned, so a look made after
     /// it misses nothing the application announces. Asked only for a condition
-    /// whose every change is announced. `left` is how long is left to subscribe in,
-    /// asked before each registration; nothing is asked once it answers 0.
+    /// whose every change is announced, once its first look found it not holding.
+    /// `left` is how long is left to subscribe in, asked before each registration:
+    /// nothing more is asked once it answers 0, or `None`, a pause, which stops the
+    /// asking without a word because the wait reports the pause itself.
     ///
     /// macOS watches the application's accessibility notifications, and answers
     /// [`Unwatched`] unless every registration was taken ([`take_each`]); a
@@ -586,7 +588,7 @@ pub trait Ax {
         &self,
         pid: i32,
         needs: Needs,
-        left: &mut dyn FnMut() -> u64,
+        left: &mut dyn FnMut() -> Option<u64>,
     ) -> Result<Box<dyn Watch>, Refusal>;
 }
 
@@ -932,16 +934,17 @@ pub fn subscription(code: i32) -> Subscription {
 ///
 /// What was taken comes back, in order, as what the watch must remove, beside
 /// whether every registration was. Asking stops at the first that is not taken,
-/// and once `left` answers 0 (the wait's time ran out, or a pause): a wait
-/// that missed one name looks at the poll whatever else it took, so asking for
-/// the rest would only spend messages. That stop writes one line on stderr,
-/// with the pid, the name and the code and never anything the application
-/// holds, so a wait on the poll is never silent. A broken system is a refusal.
+/// and once `left` answers 0 (the wait's time ran out): a wait that missed one
+/// name looks at the poll whatever else it took, so asking for the rest would
+/// only spend messages. That stop writes one line on stderr, with the pid, the
+/// name and the code and never anything the application holds, so a wait on the
+/// poll is never silent. A pause (`left` answers `None`) stops it with no line:
+/// the wait ends `cancelled`, not on the poll. A broken system is a refusal.
 #[cfg(any(target_os = "macos", test))]
 pub fn take_each(
     pid: i32,
     needs: Needs,
-    left: &mut dyn FnMut() -> u64,
+    left: &mut dyn FnMut() -> Option<u64>,
     mut add: impl FnMut(Registration, u64) -> i32,
 ) -> (Vec<Registration>, Result<bool, Refusal>) {
     let on = [Some(On::Application), needs.control.map(|_| On::Control)];
@@ -951,7 +954,10 @@ pub fn take_each(
         .flat_map(|on| needs.names.iter().map(move |name| (on, *name)));
     let mut taken = Vec::new();
     for (on, name) in wanted {
-        let ms = left().min(READ_TIMEOUT_MS);
+        let Some(left) = left() else {
+            return (taken, Ok(false));
+        };
+        let ms = left.min(READ_TIMEOUT_MS);
         if ms == 0 {
             eprintln!(
                 "compux: wait: pid {pid}: no time left to subscribe to {name} on the {}: this \
@@ -985,6 +991,33 @@ pub fn take_each(
 /// watch is answerable for. Held below the reply's margin (`main.rs`), which it
 /// shares with the last look's own messages.
 pub const REMOVAL_BUDGET_MS: u64 = 100;
+
+/// What one removal of a wait's registration came to (M119).
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// Removed: on to the next.
+    Removed,
+    /// The application has gone (-25202): nothing is left to remove from, and
+    /// nothing is said.
+    Gone,
+    /// The application did not answer in time (-25204): removing stops, the
+    /// observer's release ends the rest, and one line on stderr says so.
+    Unanswered,
+    /// Any other code: said on stderr, and removing goes on.
+    Refused,
+}
+
+/// What an application's answer to one removal means ([`Removal`]).
+#[cfg(any(target_os = "macos", test))]
+pub fn removal(code: i32) -> Removal {
+    match code {
+        0 => Removal::Removed,
+        INVALID_UI_ELEMENT => Removal::Gone,
+        CANNOT_COMPLETE => Removal::Unanswered,
+        _ => Removal::Refused,
+    }
+}
 
 // --- accessibility activation: the decision, apart from the FFI ----------------
 
@@ -1077,9 +1110,9 @@ pub fn switched(code: i32, read_back: Option<bool>) -> Switched {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::{
-        take_each, Ax, Clock, Expander, Facts, Focus, Frame, Handle, Needs, On, Refusal,
-        Registration, Retained, Route, Routes, States, Switched, Unread, Unwatched, Watch, Write,
-        CANNOT_COMPLETE, INVALID_UI_ELEMENT, READ_TIMEOUT_MS, REMOVAL_BUDGET_MS,
+        removal, take_each, Ax, Clock, Expander, Facts, Focus, Frame, Handle, Needs, On, Refusal,
+        Registration, Removal, Retained, Route, Routes, States, Switched, Unread, Unwatched, Watch,
+        Write, CANNOT_COMPLETE, INVALID_UI_ELEMENT, READ_TIMEOUT_MS, REMOVAL_BUDGET_MS,
     };
     use core_foundation::array::CFArray;
     use core_foundation::base::{CFType, CFTypeRef, TCFType};
@@ -1884,7 +1917,7 @@ mod mac {
             &self,
             pid: i32,
             needs: Needs,
-            left: &mut dyn FnMut() -> u64,
+            left: &mut dyn FnMut() -> Option<u64>,
         ) -> Result<Box<dyn Watch>, Refusal> {
             let control = needs.control.and_then(|handle| self.element(handle));
             Ok(
@@ -2432,7 +2465,7 @@ mod mac {
         pid: i32,
         needs: Needs,
         control: Option<CFType>,
-        left: &mut dyn FnMut() -> u64,
+        left: &mut dyn FnMut() -> Option<u64>,
         messages: Arc<AtomicU64>,
     ) -> Result<Option<Observer>, Refusal> {
         let app = application_element(pid).ok_or_else(|| {
@@ -2536,9 +2569,10 @@ mod mac {
     impl Drop for Observer {
         /// Remove every registration taken, one message each, all of them within
         /// [`REMOVAL_BUDGET_MS`]: each message's timeout is what is left of it.
-        /// Removing stops at the first removal the application cannot answer (it
-        /// quit, or stayed busy past the timeout), which would only spend the rest
-        /// on the same answer, and once the budget is spent. Releasing the observer
+        /// Removing stops at the first removal the application cannot answer
+        /// ([`removal`]): it quit, which says nothing, or stayed busy past the
+        /// timeout, which says so once; going on would only spend the rest on the
+        /// same answer. It stops too once the budget is spent. Releasing the observer
         /// then closes its port, so a registration left behind never reaches this
         /// process again. The budget is what bounds the time between a wait's end
         /// and its reply that removal adds, on every way out of the wait.
@@ -2568,10 +2602,19 @@ mod mac {
                         notification.as_concrete_TypeRef(),
                     )
                 };
-                match code {
-                    0 => {}
-                    INVALID_UI_ELEMENT | CANNOT_COMPLETE => break,
-                    code => eprintln!("compux: wait: {name} removal refused (AXError {code})"),
+                match removal(code) {
+                    Removal::Removed => {}
+                    Removal::Gone => break,
+                    Removal::Unanswered => {
+                        eprintln!(
+                            "compux: wait: {name} removal not answered in time (AXError {code}): \
+                             the observer's release ends the rest"
+                        );
+                        break;
+                    }
+                    Removal::Refused => {
+                        eprintln!("compux: wait: {name} removal refused (AXError {code})")
+                    }
                 }
             }
         }
@@ -2922,7 +2965,7 @@ mod stub {
             &self,
             _pid: i32,
             _needs: Needs,
-            _left: &mut dyn FnMut() -> u64,
+            _left: &mut dyn FnMut() -> Option<u64>,
         ) -> Result<Box<dyn Watch>, Refusal> {
             Ok(Box::new(Unwatched))
         }
@@ -3656,7 +3699,7 @@ impl Announcing {
         script: &Rc<RefCell<Announcing>>,
         pid: i32,
         needs: Needs,
-        left: &mut dyn FnMut() -> u64,
+        left: &mut dyn FnMut() -> Option<u64>,
     ) -> Result<Box<dyn Watch>, Refusal> {
         let (taken, every) = {
             let mut announcing = script.borrow_mut();
@@ -4197,7 +4240,7 @@ impl Ax for Recorder {
         &self,
         pid: i32,
         needs: Needs,
-        left: &mut dyn FnMut() -> u64,
+        left: &mut dyn FnMut() -> Option<u64>,
     ) -> Result<Box<dyn Watch>, Refusal> {
         let script = self.state().announcing.clone();
         match script {
@@ -4354,11 +4397,11 @@ mod tests {
             control: Some(Handle(9)),
         };
         let mut asked = Vec::new();
-        let mut lefts = [1_000, 1_000, 1_000, 40].into_iter();
+        let mut lefts = [1_000, 1_000, 1_000, 40].into_iter().map(Some);
         let (taken, every) = take_each(
             7,
             needs,
-            &mut || lefts.next().unwrap_or(0),
+            &mut || lefts.next().unwrap_or(Some(0)),
             |registration, timeout_ms| {
                 asked.push((registration, timeout_ms));
                 0
@@ -4391,22 +4434,70 @@ mod tests {
         let title = (On::Application, "AXTitleChanged");
         for code in [-25207, -25208, -25202, -25204] {
             let refused = [(window, code)];
-            let (taken, every) = take_each(7, needs, &mut || 1_000, answering(&refused));
+            let (taken, every) = take_each(7, needs, &mut || Some(1_000), answering(&refused));
             assert_eq!((taken, every), (vec![title], Ok(false)), "AXError {code}");
 
             let refused = [(title, code)];
             let mut asked = 0;
             let mut add = answering(&refused);
-            let (taken, every) = take_each(7, needs, &mut || 1_000, |registration, ms| {
+            let (taken, every) = take_each(7, needs, &mut || Some(1_000), |registration, ms| {
                 asked += 1;
                 add(registration, ms)
             });
             assert_eq!((taken, every, asked), (Vec::new(), Ok(false), 1));
         }
 
-        let mut lefts = [1_000, 0].into_iter();
-        let (taken, every) = take_each(7, needs, &mut || lefts.next().unwrap_or(0), answering(&[]));
+        let mut lefts = [1_000, 0].into_iter().map(Some);
+        let (taken, every) = take_each(
+            7,
+            needs,
+            &mut || lefts.next().unwrap_or(Some(0)),
+            answering(&[]),
+        );
         assert_eq!((taken, every), (vec![title], Ok(false)));
+    }
+
+    // A pause while a watch subscribes stops the asking at once, as no time left
+    // does, and hands back what was taken to be removed; the wait itself then
+    // ends `cancelled`.
+    #[test]
+    fn a_pause_stops_a_watch_asking() {
+        let needs = Needs {
+            names: NAMES,
+            control: Some(Handle(9)),
+        };
+        let mut lefts = [Some(1_000), None].into_iter();
+        let mut asked = 0;
+        let (taken, every) = take_each(
+            7,
+            needs,
+            &mut || lefts.next().unwrap_or(None),
+            |_registration, _ms| {
+                asked += 1;
+                0
+            },
+        );
+        assert_eq!(taken, vec![(On::Application, "AXTitleChanged")]);
+        assert_eq!((every, asked), (Ok(false), 1));
+    }
+
+    // A removal the application answers is one fact of four: removed, gone (it
+    // quit, nothing to say), not answered in time (removing stops, and says so),
+    // or refused (said, and removing goes on).
+    #[test]
+    fn every_answer_to_a_removal_is_classified() {
+        let rows = [
+            (0, Removal::Removed),
+            (-25202, Removal::Gone),
+            (-25204, Removal::Unanswered),
+            (-25200, Removal::Refused),
+            (-25211, Removal::Refused),
+            (-25207, Removal::Refused),
+            (1, Removal::Refused),
+        ];
+        for (code, meant) in rows {
+            assert_eq!(removal(code), meant, "AXError {code}");
+        }
     }
 
     // A broken system refuses the wait, the detail naming the notification and
@@ -4418,7 +4509,7 @@ mod tests {
             control: None,
         };
         let refused = [((On::Application, "AXWindowCreated"), -25211)];
-        let (taken, every) = take_each(7, needs, &mut || 1_000, answering(&refused));
+        let (taken, every) = take_each(7, needs, &mut || Some(1_000), answering(&refused));
         assert_eq!(taken, vec![(On::Application, "AXTitleChanged")]);
         let refusal = every.expect_err("refused");
         assert!(!refusal.sent());

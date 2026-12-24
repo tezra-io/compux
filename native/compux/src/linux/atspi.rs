@@ -1609,7 +1609,7 @@ impl Ax for Real {
         &self,
         _pid: i32,
         _needs: Needs,
-        _left: &mut dyn FnMut() -> u64,
+        _left: &mut dyn FnMut() -> Option<u64>,
     ) -> Result<Box<dyn Watch>, Refusal> {
         Ok(Box::new(Unwatched))
     }

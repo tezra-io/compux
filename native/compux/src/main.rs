@@ -11858,8 +11858,9 @@ mod tests {
 
     // A wait on an announced kind where the system cannot watch the application
     // (M119), accessibility off, ends with why, in the code an accessibility
-    // message that failed carries, before it reads anything; it never looks at the
-    // poll instead. After an input, the receipt still says the input went out. A
+    // message that failed carries, after the one look that comes before it
+    // subscribes; it never looks at the poll instead. After an input, the receipt
+    // still says the input went out. A
     // wait on any other kind subscribes to nothing, so the same application
     // answers it as it always did.
     #[test]
@@ -11897,7 +11898,11 @@ mod tests {
             detail.contains("AXMenuOpened") && detail.contains("-25211"),
             "{detail}"
         );
-        assert_eq!(app.walks(), walks, "nothing was read");
+        assert_eq!(
+            app.walks(),
+            walks + 1,
+            "one look, which found no menu, before the watch was refused"
+        );
 
         let mut typing = verb_at("type", &observation, "e2", json!({"text": "!"}));
         typing.check = wire::Check::Semantic;

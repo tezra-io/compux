@@ -547,29 +547,39 @@ no multiple of 100, or one an application keeps announcing changes to. It never 
 - **macOS** watches the application only for a wait on a condition whose every change has a notification, and only for
   those notifications: `value` (`AXValueChanged`, on the control as well as on the application), `window_title`
   (`AXTitleChanged`, `AXFocusedWindowChanged`, `AXMainWindowChanged`, `AXWindowCreated`) and `menu_open`
-  (`AXMenuOpened`). The watch changes when a wait looks, never what it answers. It subscribes before the wait's first
-  look, within the wait's own time, which subscribing counts against, and unsubscribes when the wait ends, however it
-  ends, within 100 ms of the 250 ms the reply keeps (below). Only once the application has taken every one of those
-  notifications does the wait look every 250 ms, and a notification brings the next look forward: to 100 ms after the
-  last look began when it comes before then, where the poll would have looked, and else to 25 ms after it, so a burst
-  is one look and no look comes sooner than the poll's would have. 250 ms is how long a change the application failed
-  to announce waits at worst, and a state that nothing announces and that lasts 100 to 250 ms can fall between two
-  looks and be missed, where the poll would have seen it; a condition that stays held is never missed. Two changes of
-  these kinds are found by the tick, at worst 250 ms late: a new description of a window with no title, which is that
-  window's label, and, under a binding, a menu the window server ties to the bound window more than 25 ms after its
-  `AXMenuOpened`. A notification is only a reason to look: only a look says the condition holds.
+  (`AXMenuOpened`). The watch changes when a wait looks, never what it answers. The first look comes before anything is
+  subscribed to, so a wait whose condition already holds is answered by it and subscribes to nothing. Only when that
+  look finds it not holding does the wait subscribe, within its own time, which subscribing counts against: `waited_ms`
+  runs from the first look, so a watched wait that is not met reports its `timeout_ms`, subscribing included. The
+  second look comes 100 ms after the first began, as the poll's would, so a change made while the wait subscribed is
+  found no later than the poll would find it. It unsubscribes when the wait ends, however it ends, within 100 ms of
+  the 250 ms the reply keeps (below). Only once the application has taken every one of those notifications does the
+  wait look every 250 ms, and a notification brings the next look forward: to 100 ms after the last look began when it
+  comes before then, where the poll would have looked, and else to 25 ms after it, so a burst is one look and no look
+  comes sooner than the poll's would have. The look after one a notification brought comes 100 ms after it, so what
+  an application makes readable a moment after it announces it is found then; that look neither moves the 250 ms,
+  which still counts from the look the notification brought, nor brings a look 100 ms after itself, so a burst costs
+  one look more than a quiet wait and a quiet wait costs none. 250 ms is how long a change the application failed to
+  announce waits at worst, and a state that nothing announces and that lasts 100 to 250 ms can fall between two looks
+  and be missed, where the poll would have seen it; a condition that stays held is never missed. A new description of
+  a window with no title, which is that window's label, is announced by nothing, so it is found 250 ms late at worst.
+  Under a binding, a menu that becomes the bound window's (opens inside it, or names it as its `AXWindow`) only after
+  the look its `AXMenuOpened` brought is found by a later look: the one 100 ms after that look, or the next one when it
+  becomes the window's later still. A notification is only a reason to look: only a look says the condition holds.
 
-  An application that does not take one of the notifications, because it does not post or implement it, has quit, or
-  is busy or still launching, leaves the wait looking every 100 ms exactly as a wait that subscribes to nothing; the
-  helper asks for no more once one is not taken, removes what it took, and writes one line on its stderr naming the
-  pid, the notification and the AXError, never anything the application holds. A system that cannot watch at all ends
-  the wait before it reads anything, refused `ax_action_failed`, the detail naming the call or the notification and
-  the AXError: the observer could not be made, accessibility is off (`-25211`), or a subscription was answered
-  `-25200`, `-25201`, `-25203`, `-25209` or a code no subscription is documented to answer. Every other condition
-  subscribes to nothing, sends nothing it did not send before, and looks every 100 ms, as it always did, because
-  something it reads changes unannounced: being `enabled` has no notification; `appears`, `text` and `disappears` by
-  `role`/`name` read a control's name, which may be its description, and its frame, and no notification announces
-  either; and an application that quits, which ends a `disappears` or a `menu_closed`, announces nothing.
+  An application that does not take one of the notifications, because it does not post or implement it, has quit, or is
+  busy or still launching, leaves the wait looking every 100 ms exactly as a wait that subscribes to nothing; the helper
+  asks for no more once one is not taken, removes what it took, and writes one line on its stderr naming the pid, the
+  notification and the AXError, never anything the application holds. A removal the application does not answer in time
+  (`-25204`) stops the removing, which releasing the observer finishes, and writes one such line; one an application
+  that has quit answers (`-25202`) stops it and writes nothing. A system that cannot watch at all ends the wait after
+  its first look, which did not find the condition holding, refused `ax_action_failed`, the detail naming the call or
+  the notification and the AXError: the observer could not be made, accessibility is off (`-25211`), or a subscription
+  was answered `-25200`, `-25201`, `-25203`, `-25209` or a code no subscription is documented to answer. Every other
+  condition subscribes to nothing, sends nothing it did not send before, and looks every 100 ms, as it always did,
+  because something it reads changes unannounced: being `enabled` has no notification; `appears`, `text` and
+  `disappears` by `role`/`name` read a control's name, which may be its description, and its frame, and no notification
+  announces either; and an application that quits, which ends a `disappears` or a `menu_closed`, announces nothing.
 - **Linux** looks every 100 ms.
 
 **The request's deadline.** A wait never outlives the request that asked for it. The wait is the smaller of
@@ -837,7 +847,7 @@ Every `error` code protocol 13 answers; protocol 13 adds `visual_binding_require
 | `ax_action_unsupported` | The control has no route for this verb. Nothing sent, nothing clicked instead. |
 | `state_unreadable` | A verb could not read the state it acts from, so it could not decide whether or how to act. Nothing sent. That state is a toggle's or an expander's; on Linux also a scroll bar's range (or one that reads as no range), a field's selection or caret before `type`, and an item's place in its container before `select`. On Linux the reads before a write are held to the verb's own time: reads that use it up end the verb here too. |
 | `focus_refused` | `focus` on a control whose window is not the active one. Nothing sent. |
-| `ax_action_failed` | The application refused the message. Nothing went out. On macOS also a `value`, `window_title` or `menu_open` wait where the system cannot watch the application (§5.1): the observer could not be made, accessibility is off, or a subscription was answered as only a broken system answers one. It read nothing, and an action's receipt still says whether its input went out. An application that does not take a notification is no refusal: the wait looks every 100 ms. |
+| `ax_action_failed` | The application refused the message. Nothing went out. On macOS also a `value`, `window_title` or `menu_open` wait where the system cannot watch the application (§5.1): the observer could not be made, accessibility is off, or a subscription was answered as only a broken system answers one. It looked once, before it subscribed, and an action's receipt still says whether its input went out. An application that does not take a notification is no refusal: the wait looks every 100 ms. |
 | `ax_timed_out` | The message went out and no answer came; never repeated. |
 | `scope_not_found` | An `elements` scope has no root: no focused window, nothing focused, no menu or dialog open, focus or the only menu or dialog in another window than the bound one (§2.1), or the scan for a menu or dialog stopped before it finished (the detail says which). A condition reads such a scope as empty instead (§5.1), and one a scan stopped short of as unproven. |
 | `accessibility_unavailable` | A build with no accessibility API (neither macOS nor Linux) was asked to read or act on controls. |
