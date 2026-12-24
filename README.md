@@ -69,7 +69,9 @@ its `target_id`. A screenshot, a click or a key on it is refused
 `visual_binding_required` rather than served from a picture. List with
 `Compux.windows(cu, mode: :semantic)` to choose one without reading a display;
 `hello`'s `capabilities["target_modes"]` says which modes the session offers. X11
-binds `:visual` only. `Compux.Protocol.target_mode/1` reads the mode back from the
+binds `:visual` only, and so does a macOS that no longer has the private function
+(`_AXUIElementGetWindow`) a semantic binding names its window through.
+`Compux.Protocol.target_mode/1` reads the mode back from the
 selection, from a screenshot, listing or wait that names the window, or from the
 receipt of an action that names it. A refusal of a read-only request carries no
 mode, and neither does `busy` or a request refused before it is parsed. PROTOCOL.md,
@@ -478,7 +480,8 @@ container, and checks the helper links nothing else).
 macOS requires the user to grant **Screen Recording** (capture) and **Accessibility**
 (input) in System Settings → Privacy & Security. Without Accessibility, synthetic
 input is silently dropped while screenshots still work — `Compux.probe/1` reports
-both grants without prompting so you can tell the user exactly what's missing.
+both grants without prompting so you can tell the user exactly what's missing. A
+window bound `:semantic` needs Accessibility alone: nothing of it is captured.
 
 ## Capture mode
 

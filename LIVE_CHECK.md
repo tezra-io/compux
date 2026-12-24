@@ -1682,9 +1682,9 @@ COMPUX_DISCLAIMED=1 python3 /tmp/cx.py "$CX"
 What to look at, in order:
 
 * the reply carries `target_id: "t1"`, the app and title you expect, `methods`,
-  and an `ax_binding`. **`"bound"` is what you want**: `ambiguous` means the
-  fixture has two windows that look alike (close one), `unavailable` means its
-  accessibility window could not be matched (note it — step 5 depends on it);
+  and an `ax_binding`. **`"bound"` is what you want**: `ambiguous` means two of
+  the fixture's accessibility windows named its window id (note it), `unavailable`
+  means none did, or its id could not be read (note it — step 5 depends on it);
 * it carries a picture — `width`, `height`, `observation_id` — and those
   dimensions are the WINDOW's, not the display's. Decode the image and confirm it
   is the fixture window and nothing around it;
@@ -3303,10 +3303,12 @@ withdrawn and works again under the same `target_id` once it is back.
   `"indicator": "present"`).
 * **Accessibility on the launching terminal**, with `COMPUX_DISCLAIMED=1` as in
   every section. Step 5 takes it away and gives it back.
-* **Screen Recording: note whether the terminal has it.** How a semantic selection
-  matches the window to its accessibility window is still being decided, and one of
-  the ways it may go needs Screen Recording for the window's title. Record the
-  grant beside every row of step 2, so the row can be read whichever way that goes.
+* **Screen Recording off for the launching terminal**, for the whole check. A
+  semantic binding names its window by the window id its accessibility window gives
+  (`_AXUIElementGetWindow`, a private macOS function), never by a title, so it needs
+  Accessibility alone. If the terminal holds Screen Recording, turn it off first and
+  write down that it did, to give it back after step 6. `{"action":"probe"}` must then
+  say `"screen_capture": false` and `"input_control": true`.
 * **The fixture application** (`scripts/build_fixture_app.sh`, as in the slice-4
   section), running with `--state-file /tmp/fixture.json`, for step 4.
 * `cx.py` from the slice-2 section, with `"protocol_version": 13` in its `hello`.
@@ -3316,7 +3318,11 @@ withdrawn and works again under the same `target_id` once it is back.
 ## 1. The handshake (10 seconds, fails fastest)
 
 The first line must say `"protocol_version": 13`, and `capabilities` must carry
-`"target_modes": ["semantic", "visual"]` and `"indicator": "present"`.
+`"target_modes": ["semantic", "visual"]` and `"indicator": "present"`. A
+`"target_modes": ["visual"]` says this macOS no longer has `_AXUIElementGetWindow`:
+stop, write down the macOS version, and send
+`{"action":"select_target","window_id":1,"mode":"semantic"}`, which must be refused
+`semantic_binding_unavailable` with a detail that names the function.
 
 ## 2. The window match, on real applications (no input)
 
@@ -3333,12 +3339,13 @@ COMPUX_DISCLAIMED=1 python3 /tmp/cx.py "$CX"
 ```
 
 The applications: the fixture app, TextEdit with a saved document, Finder, Safari
-or Chrome, System Settings, an Electron application (VS Code or Slack), a window
-whose title is empty, and two windows of one application with the same title (two
-untitled TextEdit documents).
+or Chrome, System Settings, an Electron application (VS Code or Slack), and two
+windows of one application with the same title (two untitled TextEdit documents).
+Without Screen Recording a row of another application's window has an empty
+`title`: tell the windows apart by `app` and by which one is `"focused": true`
+(the one in front).
 
-For each, write down one row: the application, whether the terminal held Screen
-Recording, and what the selection answered.
+For each, write down one row: the application, and what the selection answered.
 
 * **Bound** is `"target_mode": "semantic"`, `"methods": ["ax"]`,
   `"ax_binding": "bound"`, no `observation_id` and no `data`; the badge comes up on
@@ -3353,6 +3360,30 @@ At no point in this step, or any later one, may macOS show its screen-recording
 indicator in the menu bar or ask for Screen Recording. If it does, stop: a
 semantic binding captured something, and that is the defect this check exists to
 find.
+
+## 2b. Two windows at one frame, told apart (no input)
+
+Open two Finder windows, one on Documents and one on Downloads, and give them one
+frame: Window, Move & Resize, Fill on each (or drag both to the same place at the
+same size). Click the Documents window, so it is in front.
+
+```sh
+{"action":"windows","mode":"semantic"}
+#   ... two Finder rows, their `title` empty; the Documents window is the
+#   one with "focused": true. Read both ids, then:
+{"action":"select_target","window_id":<the focused one's id>,"mode":"semantic"}
+{"action":"elements","target_id":"<its target_id>"}
+{"action":"select_target","window_id":<the other one's id>,"mode":"semantic"}
+{"action":"elements","target_id":"<its target_id>"}
+{"action":"release_target"}
+```
+
+Both selections are **Bound** (`"ax_binding": "bound"`), neither `ambiguous`, and
+the badge comes up over the window each one names. The first listing names what is
+in Documents and nothing of Downloads; the second the other way round. A listing
+that shows the other folder's files is the defect this step exists to find: write
+down both listings. As in step 2, no screen-recording indicator and no prompt for
+Screen Recording at any point: this session captures nothing.
 
 ## 3. Nothing needs a picture (no input)
 
@@ -3411,13 +3442,13 @@ running helper is part of what this step records.
   the application closes it. Write down which, never `ax_binding_unavailable`.
   Only a new `select_target` binds again.
 
+Give the terminal Screen Recording back now if step 0 took it away.
+
 ## 7. What this check still cannot prove
 
 * **Every application.** Step 2 is a sample. An application whose accessibility
-  windows do not carry the window server's title or frame refuses to bind, and
-  only a row in step 2 finds it.
-* **The match itself, as it will be.** The way a window is matched to its
-  accessibility window is open; when it changes, step 2 is run again and its rows
-  compared with these.
+  windows answer no window id refuses to bind, and only a row in step 2 finds it.
+* **A later macOS.** `_AXUIElementGetWindow` is private, and an update can remove
+  it. Step 1 finds out: the helper then binds nothing semantic, and says so.
 * **An application that hangs for longer than the accessibility timeout and then
   answers late.** Step 6 resumes it at once.

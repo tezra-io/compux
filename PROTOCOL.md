@@ -43,7 +43,8 @@ they are as protocol 11 had them.
     `["display"]` at most, and a `select_target` sent anyway is `target_binding_unavailable`. `indicator` says
     whether the X11 badge, `compux-indicator-x11`, is beside the helper.
 - `target_modes` lists the modes `select_target` binds a window in on this session (§10.2): `["semantic","visual"]`
-  on macOS, `["visual"]` on X11, and `[]` wherever `targets` is false.
+  on macOS, `["visual"]` on X11 and on a macOS without `_AXUIElementGetWindow` (§10.2), and `[]` wherever
+  `targets` is false.
 - A Linux helper started with no display of its own takes the session's `DISPLAY`, `WAYLAND_DISPLAY` and
   `XAUTHORITY` from the user manager, as values; it never writes them into its environment. Its X connection is made
   to that display with that authority, so an adopted display is reached as the helper's own.
@@ -791,9 +792,9 @@ Every `error` code protocol 13 answers; protocol 13 adds `visual_binding_require
 | `target_minimized` | The bound window is minimized. |
 | `target_obstructed` | A pixel action on the bound window where something covers that point. |
 | `control_surface_unavailable` | No ownership badge is running for a mutation on a bound window: on Linux, `compux-indicator-x11` is not beside the helper, or it exited (§1.2). |
-| `ax_binding_unavailable` | The bound window has no accessibility element to list from. At a semantic `select_target`, none or several of the application's accessibility windows match the window, and nothing is bound; on a semantic binding, its accessibility window refuses to answer or does not answer in time: the grant withdrawn, or the application hung (§10.2). |
+| `ax_binding_unavailable` | The bound window has no accessibility element to list from. At a semantic `select_target`, not exactly one of the application's accessibility windows names the window's id, and nothing is bound; on a semantic binding, its accessibility window refuses to answer or does not answer in time: the grant withdrawn, or the application hung (§10.2). |
 | `visual_binding_required` | A request naming a semantic binding that needs a picture of the window, a point in one, or the person's pointer and keys (§10.2). Nothing captured, nothing sent. |
-| `semantic_binding_unavailable` | Linux: a semantic `select_target` or `windows` on X11, which binds a window visual only (§10.2). |
+| `semantic_binding_unavailable` | A semantic `select_target` or `windows` where no window is bound semantic: on X11, which binds a window visual only, and on a macOS without `_AXUIElementGetWindow` (§10.2). |
 | `target_binding_unavailable` | Linux: `select_target`, or a semantic `windows`, on a session that can bind no window (any but X11's); `select_target` on an X11 window that names no process (`_NET_WM_PID`), or on one whose process or title is no longer what `windows` listed. |
 
 **Controls**
@@ -1124,6 +1125,7 @@ before it reaches the binding, `busy` or a line refused as it is parsed, gets a 
 | Session | `target_modes` |
 |---|---|
 | macOS | `["semantic","visual"]` |
+| macOS without `_AXUIElementGetWindow` (below) | `["visual"]` |
 | Linux, X11 | `["visual"]` |
 | Linux, any other session | `[]`, with `targets` false |
 
@@ -1133,12 +1135,13 @@ nothing it proves with a picture:
 - **The process and the window.** At selection and before every request naming it, the window's process is the one
   bound, by its start time, and the window is listed under its id for that process and on screen. A minimized window
   is not bound, and a bound one that is minimized is `target_minimized` until it is back.
-- **The exact window.** At selection exactly one of the application's accessibility windows has the window's title
-  and frame (two points' tolerance), as a visual binding matches it. None or several is `ax_binding_unavailable`,
-  and nothing is bound: a semantic binding is nothing but its controls, so it never binds with
-  `ax_binding: "unavailable"` as a visual one may. The title compared is the window server's `kCGWindowName`, which
-  macOS gives only to a process that holds Screen Recording; without that grant a titled window has none to compare,
-  matches no accessibility window, and is refused this way.
+- **The exact window.** At selection exactly one of the application's accessibility windows names the window's
+  id: macOS's `_AXUIElementGetWindow` answers, for an accessibility window, the window server's id of the window it
+  is, and a visual binding's accessibility window is matched the same way. No title or frame is compared, so two
+  windows of one application at one frame and with no title are told apart, and a semantic binding needs the
+  Accessibility grant alone, never Screen Recording. Anything but exactly one, an application that refuses the
+  read or does not answer it in time included, is `ax_binding_unavailable`, and nothing is bound: a semantic binding
+  is nothing but its controls, so it never binds with `ax_binding: "unavailable"` as a visual one may.
 - **Still that window.** Before every request naming it, the accessibility window it was bound through still
   answers. One that names nothing now (the window closed, whatever window has its id since) is
   `target_unavailable`, and so is a window whose id the window server now lists for another process. One that
@@ -1207,3 +1210,10 @@ bound (the watch on its destruction, its id given to another window, its process
 lives in its Composite stream, and a binding with no stream could not tell its window from the next one given its
 id. On a Linux session that binds no window at all, a semantic `select_target` and a semantic `windows` are both
 `target_binding_unavailable`, as every selection there is.
+
+**macOS: a private function.** The exact window is read through `_AXUIElementGetWindow`, which Apple does not
+document and a macOS update can remove. The helper looks it up when it starts rather than linking it, so a macOS
+without it still runs the helper, and binds no window semantic: `target_modes` is `["visual"]`, and a semantic
+`select_target` or `windows` is `semantic_binding_unavailable`, the window server not asked. A visual binding is
+still made, from the window's pixels as always, but its accessibility window is matched the same way, so it binds
+with `ax_binding: "unavailable"` and `methods` `["foreground_hid"]`.

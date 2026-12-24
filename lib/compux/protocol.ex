@@ -140,7 +140,8 @@ defmodule Compux.Protocol do
   # of it, no point in it, nothing the person's pointer or keys are moved for — and
   # `visual` is protocol 11's binding. What needs a picture on a semantic binding is
   # refused `visual_binding_required`, never served by starting a capture, and a
-  # session that cannot bind semantic (X11) refuses it `semantic_binding_unavailable`.
+  # session that cannot bind semantic (X11, or a macOS without
+  # `_AXUIElementGetWindow`) refuses it `semantic_binding_unavailable`.
   # `windows` may name the mode it lists for. `target_mode/1` reads the mode a
   # reply about the bound window reports.
   @protocol_version 13

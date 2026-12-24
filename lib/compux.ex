@@ -474,10 +474,12 @@ defmodule Compux do
     * `:semantic` — by its controls alone. Nothing of the window is captured, no
       point in it is handed out, and nothing moves the person's pointer or keys:
       `elements`, `wait_for` and the verbs on a reference work in it, and anything
-      that needs a picture or a point is refused `visual_binding_required`. The
-      window must have exactly one matching accessibility window
-      (`ax_binding_unavailable` otherwise). X11, which binds visual only, refuses
-      it `semantic_binding_unavailable`.
+      that needs a picture or a point is refused `visual_binding_required`. Exactly
+      one of the application's accessibility windows must name the window's id
+      (`ax_binding_unavailable` otherwise), which needs Accessibility alone. X11,
+      which binds visual only, refuses it `semantic_binding_unavailable`, and so
+      does a macOS that no longer has `_AXUIElementGetWindow`, the private
+      function that names an accessibility window's id.
     * `:visual` — by its pixels too, from its own stream of frames.
 
   A session that binds no window refuses either mode `target_binding_unavailable`.
