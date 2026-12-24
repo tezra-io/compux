@@ -73,6 +73,7 @@
 #   press, set_value, focus, select, toggle, expand, collapse, scroll_to
 #                 -> addressed by element_ref inside an observation
 #   wait_for      -> a condition that never held (`met: false`)
+#   windows       -> two rows: one with an identity, one with none (protocol 13)
 #   select_target -> bind a window: a target_id, its identity, its methods, a first
 #                    observation
 #   release_target-> let the bound window go (ok whether or not one was bound)
@@ -411,6 +412,26 @@ sub request {
             . qq("mime":"image/png","width":$SENT_W,"height":$SENT_H,"data":"AAA",)
             . qq("observation_id":"$obs","observation_kind":"image",)
             . qq("captured_at_monotonic_ns":1,"frame_seq":$OBS_COUNTER),
+            $line);
+        return;
+    }
+
+    # Protocol 13: two rows in the helper's shape, one whose process proved an
+    # identity and one whose process proved none. Like the default it says which
+    # `mutation_seq` it saw, so a test can see a read carried none.
+    if ($action eq 'windows') {
+        my ($seq) = $line =~ /"mutation_seq":(\d+)/;
+        $seq = 'null' unless defined $seq;
+        $OBS_COUNTER++;
+        my $obs = "fake-$OBS_COUNTER";
+        ok_response($id,
+            qq("windows":[{"id":4711,"app":"FixtureApp","title":"Untitled","focused":true,)
+            . qq("region":{"x":0,"y":0,"w":800,"h":600},)
+            . qq("identity":{"bundle_id":"com.example.fixture","team_id":"A1B2C3D4E5","apple":false}},)
+            . qq({"id":4712,"app":"FixtureApp","title":"Untitled","focused":false,)
+            . qq("region":{"x":40,"y":40,"w":400,"h":300},"identity":null}],)
+            . qq("observation_id":"$obs","observation_kind":"semantic",)
+            . qq("captured_at_monotonic_ns":1,"seen_mutation_seq":$seq),
             $line);
         return;
     }

@@ -133,7 +133,7 @@ defmodule Compux.Protocol do
   # id, the signing team and whether Apple signed it, or null where nothing proved
   # one — read from the bound process itself at selection. A policy on that field
   # cannot be kept against a helper that never sends it, so the version bumps and
-  # the handshake refuses the pairing. `identity/1` reads it.
+  # the handshake refuses the pairing. `app_identity/1` reads it.
   @protocol_version 13
 
   # The systems whose helper of this release answers `observe_start` with a
@@ -296,20 +296,22 @@ defmodule Compux.Protocol do
   What a window's process's code signature proves (v13, PROTOCOL.md §10): exactly
   `"bundle_id"` and `"team_id"`, each a string or `nil`, and `"apple"`, a boolean.
   """
-  @type identity :: %{required(String.t()) => String.t() | boolean() | nil}
+  @type app_identity :: %{required(String.t()) => String.t() | boolean() | nil}
 
   @doc """
-  The `identity` of a `windows` row or a `select_target` reply (v13): `{:ok,
-  identity}`, or `{:ok, nil}` where the helper proved none (on X11, always). A
+  The application that owns a window, from the `identity` field of a `windows`
+  row or a `select_target` reply (v13): `{:ok, app_identity}`, or `{:ok, nil}`
+  where the helper proved none (on X11, always). Not the helper's own identity,
+  which the handshake reads (`Compux.Transport.identity/1`). A
   policy treats `nil` as unknown, never as a match. An identity always has
   Apple's anchor (`"apple"`) or a team behind it, so its `"bundle_id"` was sealed
   by Apple or by that team. Any other shape, one neither vouches for, or a reply
   without the field, is `{:error, reason}`: nothing is read in part.
   """
-  @spec identity(map()) :: {:ok, identity() | nil} | {:error, String.t()}
-  def identity(%{"identity" => nil}), do: {:ok, nil}
+  @spec app_identity(map()) :: {:ok, app_identity() | nil} | {:error, String.t()}
+  def app_identity(%{"identity" => nil}), do: {:ok, nil}
 
-  def identity(%{
+  def app_identity(%{
         "identity" =>
           %{"bundle_id" => bundle_id, "team_id" => team_id, "apple" => apple} = identity
       })
@@ -319,11 +321,14 @@ defmodule Compux.Protocol do
       else: {:error, "identity is not one protocol 13 sends: #{inspect(identity)}"}
   end
 
-  def identity(%{"identity" => other}),
+  def app_identity(%{"identity" => other}),
     do: {:error, "identity is not one protocol 13 sends: #{inspect(other)}"}
 
-  def identity(reply) when is_map(reply),
+  def app_identity(reply) when is_map(reply),
     do: {:error, "the reply carries no identity: it came from a helper before protocol 13"}
+
+  def app_identity(other),
+    do: {:error, "a window's identity is read from a reply map, not #{inspect(other)}"}
 
   # Printable ASCII, 1 to 255 bytes: the helper sends null rather than an id outside
   # that, so one arriving here is a helper this library does not speak to.

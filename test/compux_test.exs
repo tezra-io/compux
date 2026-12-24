@@ -710,6 +710,26 @@ defmodule CompuxTest do
       assert :ok = Compux.stop(cu)
     end
 
+    # v13: every row names the application that owns its window, or null where
+    # nothing proved one, and each arrives as the helper wrote it.
+    test "a listing carries each window's application identity" do
+      assert {:ok, cu} = Compux.start(binary_path: @fake)
+
+      assert {:ok, list} = Compux.windows(cu)
+      [fixture, unproved] = list["windows"]
+
+      assert Compux.Protocol.app_identity(fixture) ==
+               {:ok,
+                %{
+                  "bundle_id" => "com.example.fixture",
+                  "team_id" => "A1B2C3D4E5",
+                  "apple" => false
+                }}
+
+      assert Compux.Protocol.app_identity(unproved) == {:ok, nil}
+      assert :ok = Compux.stop(cu)
+    end
+
     # v13: a selection names the application that owns the window by what its
     # process's signature proves, and the field reaches the caller as the helper
     # wrote it.
@@ -718,7 +738,7 @@ defmodule CompuxTest do
 
       assert {:ok, bound} = Compux.select_target(cu, 4711)
 
-      assert Compux.Protocol.identity(bound) ==
+      assert Compux.Protocol.app_identity(bound) ==
                {:ok,
                 %{
                   "bundle_id" => "com.example.fixture",

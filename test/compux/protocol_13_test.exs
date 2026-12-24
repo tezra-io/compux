@@ -1,8 +1,8 @@
 defmodule Compux.Protocol13Test do
   # Protocol 13: every `windows` row, and a `select_target` reply, name the
   # application that owns the window by what its process's code signature proves
-  # (PROTOCOL.md §10). `identity/1` is the one reading of that field a caller makes,
-  # so a shape the helper never sends is an error here, not a guess.
+  # (PROTOCOL.md §10). `app_identity/1` is the one reading of that field a caller
+  # makes, so a shape the helper never sends is an error here, not a guess.
   use ExUnit.Case, async: true
 
   alias Compux.Protocol
@@ -17,23 +17,23 @@ defmodule Compux.Protocol13Test do
     assert Protocol.protocol_version() == 13
   end
 
-  describe "identity/1" do
+  describe "app_identity/1" do
     test "reads a windows row's identity as the helper sent it" do
-      assert Protocol.identity(row(@notes)) == {:ok, @notes}
+      assert Protocol.app_identity(row(@notes)) == {:ok, @notes}
     end
 
     test "reads a select_target reply's identity the same way" do
       reply = %{"target_id" => "t1", "app" => "Notes", "identity" => @notes}
 
-      assert Protocol.identity(reply) == {:ok, @notes}
+      assert Protocol.app_identity(reply) == {:ok, @notes}
     end
 
     test "an Apple platform binary has no team, and code outside a bundle no bundle id" do
       apple = %{"bundle_id" => "com.apple.iCal", "team_id" => nil, "apple" => true}
       tool = %{"bundle_id" => nil, "team_id" => "A1B2C3D4E5", "apple" => false}
 
-      assert Protocol.identity(row(apple)) == {:ok, apple}
-      assert Protocol.identity(row(tool)) == {:ok, tool}
+      assert Protocol.app_identity(row(apple)) == {:ok, apple}
+      assert Protocol.app_identity(row(tool)) == {:ok, tool}
     end
 
     # The helper proves an identity only where Apple's anchor or a team vouches
@@ -42,16 +42,23 @@ defmodule Compux.Protocol13Test do
     test "an identity neither Apple nor a team vouches for is refused" do
       ad_hoc = %{"bundle_id" => "com.apple.iCal", "team_id" => nil, "apple" => false}
 
-      assert {:error, reason} = Protocol.identity(row(ad_hoc))
+      assert {:error, reason} = Protocol.app_identity(row(ad_hoc))
       assert reason =~ "identity"
     end
 
     test "null is an identity nothing proved" do
-      assert Protocol.identity(row(nil)) == {:ok, nil}
+      assert Protocol.app_identity(row(nil)) == {:ok, nil}
+    end
+
+    test "anything but a reply is refused with a reason, never raised on" do
+      for bad <- [nil, "identity", [identity: nil]] do
+        assert {:error, reason} = Protocol.app_identity(bad), inspect(bad)
+        assert reason =~ "reply"
+      end
     end
 
     test "a reply without the field is from a helper before protocol 13" do
-      assert {:error, reason} = Protocol.identity(%{"id" => 20, "app" => "Notes"})
+      assert {:error, reason} = Protocol.app_identity(%{"id" => 20, "app" => "Notes"})
       assert reason =~ "protocol 13"
     end
 
@@ -67,7 +74,7 @@ defmodule Compux.Protocol13Test do
             %{@notes | "bundle_id" => String.duplicate("a", 256)},
             %{@notes | "team_id" => 42}
           ] do
-        assert {:error, reason} = Protocol.identity(row(bad)), inspect(bad)
+        assert {:error, reason} = Protocol.app_identity(row(bad)), inspect(bad)
         assert reason =~ "identity"
       end
     end
@@ -75,7 +82,7 @@ defmodule Compux.Protocol13Test do
     test "an identifier at the length bound is read" do
       long = %{@notes | "bundle_id" => String.duplicate("a", 255)}
 
-      assert Protocol.identity(row(long)) == {:ok, long}
+      assert Protocol.app_identity(row(long)) == {:ok, long}
     end
   end
 end

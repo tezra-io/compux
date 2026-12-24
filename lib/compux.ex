@@ -437,8 +437,8 @@ defmodule Compux do
   ALREADY EXPRESSED AS A `region` in that display's screenshot space.
 
   Each row's `identity` (v13) is what the owning process's code signature proves,
-  or `nil`; read it with `Compux.Protocol.identity/1`. The name in `app` proves
-  nothing.
+  or `nil`; read it with `Compux.Protocol.app_identity/1`. The name in `app`
+  proves nothing.
 
   Use it for precision. A full screenshot is downscaled so its long edge fits the
   sidecar's size budget, so on a large or ultrawide display the window you care
@@ -461,10 +461,10 @@ defmodule Compux do
 
   The reply carries the `target_id` to pass as `:target_id` from then on, the
   window's `app` and `title`, the `identity` its process's signature proves, read
-  again from the bound process (v13, `Compux.Protocol.identity/1`), the `methods`
-  this binding really offers (`foreground_hid`, plus `ax` where exactly one of the
-  application's accessibility windows matched this one), `ax_binding`, and a first
-  observation of the window.
+  again from the bound process (v13, `Compux.Protocol.app_identity/1`), the
+  `methods` this binding really offers (`foreground_hid`, plus `ax` where exactly
+  one of the application's accessibility windows matched this one), `ax_binding`,
+  and a first observation of the window.
 
   One target per helper: selecting again replaces it. A bound window is watched, so
   an action that names one is refused rather than run when the window has gone,
