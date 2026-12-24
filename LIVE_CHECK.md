@@ -1,5 +1,8 @@
 # Live check — browser capture (owner runs this)
 
+> Predates protocol 13: the versions below are the ones it ran against, and a
+> protocol 13 helper answers 13.
+
 Everything in this branch is proved by unit tests: the private-state classifier per
 browser family, the URL reduction to scheme + host + path, "a retitle is not a
 navigation", the four browser `field.value` postures (including the unreadable read that
@@ -647,6 +650,9 @@ click without it.
 ---
 
 # Live check — the protocol-7 wire and Pause (M42 slice 2)
+
+> Predates protocol 13: the versions below are the ones it ran against, and a
+> protocol 13 helper answers 13.
 
 The wire itself is proved here, and more than by unit tests: this session drove the
 BUILT sidecar through the REAL `Compux.Transport` end to end — the handshake with a
@@ -1785,14 +1791,21 @@ raised, lowered or activated, and the pointer must not have moved.
 ```
 
 Now **drag the fixture window** a few hundred points, and then send a click at a
-coordinate you read in that image:
+coordinate you read in that image, naming that image:
 
 ```
-{"action":"left_click","target_id":"t1","x":<x>,"y":<y>,"check":"image"}
+{"action":"left_click","target_id":"t1","x":<x>,"y":<y>,"observation_id":"<the observation_id that screenshot answered>","check":"image"}
 ```
+
+Name it: a click that names no image makes `cx.py` take a fresh screenshot of the
+moved window first, and a click aimed in that one rightly lands, which would read
+as the bug described below. Send it within 30 seconds of the screenshot: past that
+the image has expired and the click is `expired_observation`, which proves nothing
+here.
 
 It must be refused **`stale_observation`** with the detail `geometry_changed`, and
-nothing may be clicked. Take a fresh screenshot and click again: it must land.
+nothing may be clicked. Send the same click without its `observation_id`: `cx.py`
+takes a fresh screenshot first, and the click must land.
 
 This is the step that proves the mapping is built from the window server's bounds
 rather than from the frame's own content rectangle. That rectangle is
@@ -1917,6 +1930,9 @@ here rather than working around it.
 ---
 
 # Live check — controls by action, batched reads, an honest handshake (M86 P1)
+
+> Predates protocol 13: the versions below are the ones it ran against; `cx.py`
+> now says hello at 13, and a protocol 13 helper answers 13.
 
 **What this is for.** P1 moved the accessibility walk above the platform seam
 (`tree.rs`) and rebuilt the macOS reader under it. The walk's rules — its budgets,
@@ -2126,6 +2142,9 @@ later; the after build reads it back every 50 ms for up to 400 ms, and
   Linux build stop offering it.
 
 # Live check — controls before pixels: scopes, verbs, waits, surfaces (M86 P2)
+
+> Predates protocol 13: the versions below are the ones it ran against; `cx.py`
+> now says hello at 13, and a protocol 13 helper answers 13.
 
 **What this is for.** Protocol 12 adds scoped listings, finds, skeletons and
 drills, seven verbs on a reference that act through the accessibility API
@@ -2404,6 +2423,9 @@ against both builds (with `"protocol_version": 12` for the P2 one):
 
 # Live check — controls on Linux through AT-SPI (M86 L1)
 
+> Predates protocol 13: the versions below are the ones it ran against; `cx.py`
+> now says hello at 13, and a protocol 13 helper answers 13.
+
 **What this is for.** The Linux build now lists controls with normalised roles
 and verbs, acts on them through AT-SPI (`press`, `set_value`, `type` by
 reference, `select`, `toggle`, `expand`, `collapse`, `focus`, `scroll_to`), waits
@@ -2645,6 +2667,9 @@ arrives; a stopwatch is enough):
   cannot name the application until the window list arrives in a later stage.
 
 # Live check — Linux pixels on x11rb and the GNOME portal (M86 L2)
+
+> Predates protocol 13: the versions below are the ones it ran against; `cx.py`
+> now says hello at 13, and a protocol 13 helper answers 13.
 
 **What this is for.** The Linux build no longer captures, clicks, types or pastes
 through xcap, enigo and arboard. On X11 it speaks to the X server itself (x11rb):
@@ -3095,9 +3120,9 @@ Each with the window still bound, in the session:
   window was closed after it was bound. The badge hides.
 * **Start the fixture again**, then `{"action":"screenshot"}` once more: still
   `target_unavailable`. The new window is another window even if it got the same
-  X id, and only a new `select_target` binds it. The containers prove the case of
-  the same id given to a new window of the same process. GNOME cannot be made to
-  reuse an id on demand.
+  X id, and only a new `select_target`, with `"mode":"visual"`, binds it. The
+  containers prove the case of the same id given to a new window of the same
+  process. GNOME cannot be made to reuse an id on demand.
 
 ## C7. What C cannot prove
 
@@ -3128,6 +3153,9 @@ Each with the window still bound, in the session:
   or right. The containers prove it on a display with no window manager.
 
 # Live check — computer history on Linux (M97 stage 4)
+
+> Predates protocol 13: the versions below are the ones it ran against, and a
+> protocol 13 helper answers 13.
 
 **What this is for.** The Linux build now answers `observe_start`. It records the
 active application on its list through the accessibility bus: its windows, the
