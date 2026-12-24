@@ -189,7 +189,7 @@ pub enum Live {
 
 impl Live {
     /// The picture this request is held to. A semantic binding has none, and what
-    /// needs one is refused by name.
+    /// needs one was refused by name before it ran ([`visual_required`]).
     pub fn seen(&self) -> Result<&Seen, Failure> {
         match self {
             Live::Visual(seen) => Ok(seen),
@@ -447,9 +447,9 @@ pub fn as_failure(error: FrameError) -> Failure {
     Failure::new(error.code(), error.detail())
 }
 
-/// A semantic binding's frames: it has none. A look through one is refused by
-/// name, never served from the display, so nothing reached through a semantic
-/// binding ever captures, whatever asked.
+/// A semantic binding's frames: it has none. A look through one is never served
+/// from the display, so nothing reached through a semantic binding ever captures,
+/// whatever asked.
 pub struct Pictureless;
 
 impl Frames for Pictureless {
@@ -458,17 +458,25 @@ impl Frames for Pictureless {
     }
 }
 
+/// What a look at a semantic binding's picture answers, and never has to:
+/// `before_dispatch` refuses by name, first, every request a semantic binding does
+/// not serve ([`visual_required`]). A debug build stops here, so a test finds the
+/// path that went around that rule; a release build refuses under the rule's code
+/// rather than capture.
 fn no_picture() -> Failure {
+    if cfg!(debug_assertions) {
+        panic!("a request reached a semantic binding's picture past before_dispatch");
+    }
     Failure::new(
         "visual_binding_required",
-        "the window is bound semantic, so there is no picture of it to look at or aim in"
-            .to_string(),
+        "the window is bound semantic, so there is no picture of it".to_string(),
     )
 }
 
-/// A request that names a semantic binding and needs what it does not have: a
+/// A request that names a semantic binding and needs what it does not serve: a
 /// picture of the window, a point in one, or the person's own pointer and keys.
-pub fn pictureless(target: &Target, need: &str) -> Failure {
+/// The one refusal of it, made in `before_dispatch`.
+pub fn visual_required(target: &Target, need: &str) -> Failure {
     Failure::new(
         "visual_binding_required",
         format!(
@@ -2384,6 +2392,16 @@ mod tests {
         listed.remove(20);
         let unlisted = live(Some(&target), "t1", &windows, &ax).expect_err("gone");
         assert_eq!(unlisted.code, "target_unavailable");
+    }
+
+    // Nothing reaches a semantic binding's picture: `before_dispatch` refuses by
+    // name, first, whatever needs one, so the look behind it is a backstop that a
+    // debug build asserts is never reached rather than a second refusal.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "past before_dispatch")]
+    fn a_semantic_binding_has_no_picture_to_reach() {
+        let _never = Pictureless.capture(0);
     }
 
     // An accessibility window that will not answer is a binding whose controls

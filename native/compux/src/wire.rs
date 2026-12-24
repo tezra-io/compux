@@ -655,7 +655,7 @@ fn checked_request(value: &Value, request_id: String, action: String) -> Result<
     let (check, until) = evidence(value, &action, addressed).and_then(|(check, until)| {
         waited_on(value, &action, observation_id.is_some()).map(|waited| (check, waited.or(until)))
     })?;
-    let mode = binding_mode(value, &action)?;
+    let mode = mode_argument(value, &action)?;
 
     Ok(Request {
         request_id,
@@ -722,7 +722,7 @@ fn binding(value: &Value, action: &str) -> Result<Option<String>, String> {
 /// a visual binding where it does not. The action is matched before the value is
 /// read: on any other action a `mode` is a field it does not take, whatever it
 /// holds.
-fn binding_mode(value: &Value, action: &str) -> Result<Option<Mode>, Refused> {
+fn mode_argument(value: &Value, action: &str) -> Result<Option<Mode>, Refused> {
     match (action, value.get("mode")) {
         ("select_target" | "windows", Some(named)) => Mode::read(named)
             .map(Some)
@@ -1385,7 +1385,7 @@ impl Receipt {
     }
 
     /// The mode of the binding the action named (protocol 13).
-    pub fn bound(mut self, mode: Option<Mode>) -> Receipt {
+    pub fn target_mode(mut self, mode: Option<Mode>) -> Receipt {
         self.target_mode = mode;
         self
     }
@@ -1878,12 +1878,13 @@ mod tests {
     #[test]
     fn a_receipt_names_the_mode_of_the_binding_it_acted_in() {
         for mode in [Mode::Semantic, Mode::Visual] {
-            let receipt = Receipt::derive(true, true, None, Timings::default()).bound(Some(mode));
+            let receipt =
+                Receipt::derive(true, true, None, Timings::default()).target_mode(Some(mode));
             let frame = response(&envelope(), "r1", json!({"ok": true}), Some(receipt));
             assert_eq!(frame["receipt"]["target_mode"], json!(mode.as_str()));
         }
 
-        let display = Receipt::derive(true, true, None, Timings::default()).bound(None);
+        let display = Receipt::derive(true, true, None, Timings::default()).target_mode(None);
         let frame = response(&envelope(), "r1", json!({"ok": true}), Some(display));
         assert!(frame["receipt"].get("target_mode").is_none(), "{frame}");
     }

@@ -666,28 +666,34 @@ fn serve(
     emitter: &capture::Emitter,
     worker: &mut Worker,
 ) -> Value {
-    let bound = binding_mode(request, worker);
+    let target_mode = target_mode(request, worker);
     if let Err(refusal) = gate.admit(request) {
         return wire::error_response(
             gate.envelope(),
             &request.request_id,
             refusal.code(),
             Some(refusal.detail().to_string()),
-            receipt(request, &gate::Dispatched::default(), None, bound),
+            receipt(request, &gate::Dispatched::default(), None, target_mode),
         );
     }
 
     let outcome = handle(request, gate, emitter, worker);
     let done = gate.finish();
     let surfaces = surfaces_after(request, &done, worker);
-    reply(request, gate, outcome, done, surfaces, bound)
+    reply(request, gate, outcome, done, surfaces, target_mode)
 }
 
-/// The mode of the binding a request names (protocol 13): `None` where it names
-/// none, or names one this helper does not hold.
-fn binding_mode(request: &wire::Request, worker: &Worker) -> Option<wire::Mode> {
+/// The binding a request names, when this helper holds it under that id: `None`
+/// where it names none, or names one this helper does not hold.
+fn named_binding<'a>(request: &wire::Request, worker: &'a Worker) -> Option<&'a target::Target> {
     let target = worker.target.as_ref()?;
-    (request.target_id.as_deref() == Some(target.id.as_str())).then(|| target.sight.mode())
+    (request.target_id.as_deref() == Some(target.id.as_str())).then_some(target)
+}
+
+/// The mode of the binding a request names (protocol 13), as its receipt reports
+/// it.
+fn target_mode(request: &wire::Request, worker: &Worker) -> Option<wire::Mode> {
+    named_binding(request, worker).map(|target| target.sight.mode())
 }
 
 /// Turn what the action did into the frame that reports it.
@@ -697,7 +703,7 @@ fn reply(
     outcome: Result<Value, Failure>,
     done: gate::Dispatched,
     surfaces: Option<wire::Surfaces>,
-    bound: Option<wire::Mode>,
+    target_mode: Option<wire::Mode>,
 ) -> Value {
     // The capture verbs answer in the computer-history `ack` family, byte for byte
     // as they did at protocol 6. Their client reads that shape and nothing else.
@@ -717,7 +723,7 @@ fn reply(
                 .get("observation_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let receipt = receipt(request, &done, after, bound)
+            let receipt = receipt(request, &done, after, target_mode)
                 .map(|receipt| receipt.reported(done.state, surfaces));
             wire::response(gate.envelope(), &request.request_id, payload, receipt)
         }
@@ -729,7 +735,7 @@ fn reply(
             // `unknown` where the truth is performed-unverified. The gate recorded
             // no check either, so the receipt claims no evidence: input that went
             // out and evidence that did not are two facts, both reported.
-            let receipt = receipt(request, &done, None, bound)
+            let receipt = receipt(request, &done, None, target_mode)
                 .map(|receipt| receipt.reported(done.state, surfaces));
             // Every refusal that reaches here was cancelled (a pause sets both
             // flags), so a refusal code only ever lands in `detail` and never
@@ -755,19 +761,20 @@ fn reply(
 /// action to the screen: whether input was posted, how long each phase took,
 /// which method carried it, what its check brought back, whether the action could
 /// verify its own effect, and whether the foreground moved. None of it is inferred
-/// from the action's name. `bound` is the mode of the binding the action named.
+/// from the action's name. `target_mode` is the mode of the binding the action
+/// named.
 fn receipt(
     request: &wire::Request,
     done: &gate::Dispatched,
     after: Option<String>,
-    bound: Option<wire::Mode>,
+    target_mode: Option<wire::Mode>,
 ) -> Option<wire::Receipt> {
     if wire::carries_mutation_seq(&request.action) {
         Some(
             wire::Receipt::derive(done.posted, done.input_complete, done.check, done.timings)
                 .addressing(request.observation_id.clone(), after)
                 .noted(done.input_method, done.effect, done.foreground_changed)
-                .bound(bound),
+                .target_mode(target_mode),
         )
     } else {
         None
@@ -849,14 +856,13 @@ fn before_dispatch(
                 .to_string(),
         ));
     }
-    // Refused before anything is captured or sent, and never served by starting a
-    // capture: a semantic binding stays one until the caller binds again.
-    if let (Some(wire::Mode::Semantic), Some(need), Some(target)) = (
-        binding_mode(request, worker),
-        picture_need(request),
-        worker.target.as_ref(),
-    ) {
-        return Err(target::pictureless(target, need));
+    // The one refusal of what a semantic binding does not serve, made before
+    // anything is captured or sent and never served by starting a capture: a
+    // semantic binding stays one until the caller binds again.
+    let semantic =
+        named_binding(request, worker).filter(|target| target.sight.mode() == wire::Mode::Semantic);
+    if let (Some(target), Some(need)) = (semantic, picture_need(request)) {
+        return Err(target::visual_required(target, need));
     }
     if let Some(action) = pixel_need(request) {
         if !worker.pixels.serves(action) {
@@ -1492,20 +1498,21 @@ fn targets_supported(_pixels: &Pixels) -> bool {
     cfg!(target_os = "macos")
 }
 
-/// Can this session bind a window semantic (protocol 13)? Wherever a window can be
-/// bound but X11: there the proof that a bound window is still the one bound — the
-/// watch on its destruction, its id given to another window, its process read again
-/// once watched — lives in the window's frame stream (PROTOCOL.md §1.2), and a
-/// binding with no stream could not tell its window from the next one with its id.
-fn semantic_targets(pixels: &Pixels) -> bool {
-    targets_supported(pixels) && cfg!(target_os = "macos")
+/// Can this build bind a window semantic (protocol 13)? On macOS, which binds
+/// everywhere. Of the Linux sessions only X11 binds at all, and there the proof
+/// that a bound window is still the one bound — the watch on its destruction, its
+/// id given to another window, its process read again once watched — lives in the
+/// window's frame stream (PROTOCOL.md §1.2), and a binding with no stream could not
+/// tell its window from the next one with its id.
+fn semantic_targets() -> bool {
+    cfg!(target_os = "macos")
 }
 
 /// The binding modes `select_target` takes on this session, and none where no
 /// window can be bound.
 fn target_modes(pixels: &Pixels) -> Vec<&'static str> {
     [
-        (semantic_targets(pixels), wire::Mode::Semantic),
+        (semantic_targets(), wire::Mode::Semantic),
         (targets_supported(pixels), wire::Mode::Visual),
     ]
     .into_iter()
@@ -2322,15 +2329,11 @@ fn select_target(
             )
         })? as u32;
     // Named every time, never assumed: what a binding may do in somebody's window
-    // is the caller's decision, made where it binds.
-    let mode = request.mode.ok_or_else(|| {
-        Failure::new(
-            "invalid_argument",
-            "select_target needs mode: \"semantic\" to work in the window by its controls alone, \
-             or \"visual\" to work in its pixels too"
-                .to_string(),
-        )
-    })?;
+    // is the caller's decision, made where it binds. `wire::parse` refuses, in its
+    // own words, a selection that names none, so none reaches here.
+    let mode = request
+        .mode
+        .ok_or_else(|| Failure::from("invalid_argument"))?;
 
     // A session that cannot bind the window says so by name, before anything is
     // read.
@@ -2359,7 +2362,7 @@ fn unbindable(mode: wire::Mode, pixels: &Pixels) -> Option<Failure> {
         ));
     }
     match mode {
-        wire::Mode::Semantic if !semantic_targets(pixels) => Some(semantic_unavailable()),
+        wire::Mode::Semantic if !semantic_targets() => Some(semantic_unavailable()),
         wire::Mode::Semantic | wire::Mode::Visual => None,
     }
 }
@@ -2592,7 +2595,7 @@ impl View {
 /// The badge check is here rather than in each action, because "no ready indicator,
 /// no target mutation" is a property of the REQUEST (does it name a window, does it
 /// dispatch input) and not of what any one verb does.
-fn bound(
+fn live_binding(
     request: &wire::Request,
     gate: &Gate,
     worker: &mut Worker,
@@ -2627,9 +2630,9 @@ fn bound(
 
 /// What this request looks at: the bound window it names, or the display.
 fn view(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<View, Failure> {
-    let bound = bound(request, gate, worker)?;
+    let live = live_binding(request, gate, worker)?;
 
-    match bound {
+    match live {
         Some(target::Live::Visual(seen)) => Ok(View {
             on: Some(Display {
                 facts: seen.facts,
@@ -12581,7 +12584,7 @@ mod tests {
 
         /// Window 20 bound semantic, its badge up, and its controls listed. Answers
         /// the listing's observation.
-        fn bound(&mut self) -> String {
+        fn listing(&mut self) -> String {
             let selected = self.serve(json!({
                 "action": "select_target", "window_id": 20, "mode": "semantic"
             }));
@@ -12598,7 +12601,7 @@ mod tests {
 
         /// Window 20 bound visual as t1, as `select_target` binds it but through a
         /// scripted stream, so nothing is captured from the screen.
-        fn bound_visual(&mut self) {
+        fn bind_visual(&mut self) {
             let stream = window_frames::Recorder::new();
             stream.deliver_sized(1_000, window_frames::Health::Live, 1600, 1200, 1600 * 4);
             let display = self.worker.displays.at(0).expect("the scripted display");
@@ -12821,7 +12824,7 @@ mod tests {
     #[test]
     fn a_semantic_binding_refuses_what_needs_a_picture_and_sends_nothing() {
         let mut session = Semantic::new();
-        let observation = session.bound();
+        let observation = session.listing();
         let at = |extra: Value| {
             let mut body = json!({"target_id": "t1", "observation_id": observation});
             body.as_object_mut()
@@ -12865,7 +12868,7 @@ mod tests {
     #[test]
     fn stop_on_the_badge_bars_the_next_verb_of_a_semantic_task() {
         let mut session = Semantic::new();
-        let observation = session.bound();
+        let observation = session.listing();
         let press = json!({
             "action": "press", "target_id": "t1", "observation_id": observation,
             "element_ref": "e1"
@@ -12896,7 +12899,7 @@ mod tests {
     #[test]
     fn a_semantic_binding_whose_badge_went_away_acts_on_nothing() {
         let mut session = Semantic::new();
-        let observation = session.bound();
+        let observation = session.listing();
 
         session.launcher.exits();
         let refused = session.serve(json!({
@@ -12921,7 +12924,7 @@ mod tests {
     #[test]
     fn a_dialog_the_application_opens_is_reported_without_a_picture() {
         let mut session = Semantic::new();
-        let observation = session.bound();
+        let observation = session.listing();
 
         session.listed.change(21, |window| window.on_screen = true);
         let listing = session.serve(json!({"action": "elements", "target_id": "t1"}));
@@ -12952,7 +12955,7 @@ mod tests {
             ("bound again", "target_unavailable"),
         ] {
             let mut session = Semantic::new();
-            let observation = session.bound();
+            let observation = session.listing();
             match how {
                 "closed" => session.app.vanish(0),
                 "minimized" => session.listed.change(20, |window| window.on_screen = false),
@@ -12984,7 +12987,7 @@ mod tests {
     #[test]
     fn a_condition_reads_no_scene_for_a_binding_bound_again() {
         let mut session = Semantic::new();
-        session.bound();
+        session.listing();
         let again = session.serve(json!({
             "action": "select_target", "window_id": 20, "mode": "semantic"
         }));
@@ -13006,7 +13009,7 @@ mod tests {
     #[test]
     fn a_semantic_binding_hands_out_no_point_whatever_listing_it_names() {
         let mut session = Semantic::new();
-        session.bound_visual();
+        session.bind_visual();
         let visual = session.serve(json!({"action": "elements", "target_id": "t1"}));
         assert!(
             visual["elements"][0].get("x").is_some(),
@@ -13043,7 +13046,7 @@ mod tests {
     #[test]
     fn a_semantic_listing_serves_only_requests_that_name_its_binding() {
         let mut session = Semantic::new();
-        let observation = session.bound();
+        let observation = session.listing();
 
         for body in [
             json!({"action": "press", "observation_id": observation, "element_ref": "e1"}),
