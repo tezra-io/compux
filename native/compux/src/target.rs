@@ -440,7 +440,72 @@ pub fn select(
     gate: &Gate,
     selecting: Selecting<'_>,
 ) -> Result<Selected, Failure> {
-    let listed = selecting.windows.list().map_err(unavailable)?;
+    let found = found(window_id, selecting.windows, selecting.ax)?;
+    let window = &found.window;
+
+    // The surface is asked for in PIXELS — the window's points at the backing scale
+    // of the display it is on — because that is the unit `SCStreamConfiguration`
+    // documents and the window's own frame is in points. It is a request and
+    // nothing downstream trusts it: `transform` measures what really arrived.
+    selecting
+        .stream
+        .start(StreamWindow {
+            id: window_id,
+            width: surface_pixels(window.bounds.w, selecting.facts.scale_factor),
+            height: surface_pixels(window.bounds.h, selecting.facts.scale_factor),
+            pid: window.pid,
+        })
+        .map_err(as_failure)?;
+
+    let frames = Rc::new(TargetFrames::new(selecting.stream.clone(), gate.clock()));
+    let first = first_frame(&frames, gate)?;
+    let geometry = transform(&first, &window.bounds)?;
+
+    let identity = identity_of(&found, gate, &selecting)?;
+    let (ax_binding, ax_window) = bind_accessibility(selecting.ax, window);
+    let indicator = badge(window, gate, &selecting)?;
+
+    let target = Target {
+        id,
+        generation,
+        window_id,
+        pid: window.pid,
+        started_at: found.started_at,
+        app: window.app.clone(),
+        title: window.title.clone(),
+        identity,
+        ax_binding,
+        ax_window,
+        siblings: window_server::ids_of(&found.listed, window.pid),
+        display_id: selecting.display_id,
+        facts: selecting.facts,
+        frames,
+        indicator: Some(indicator),
+        restarts: 0,
+    };
+
+    Ok(Selected {
+        target,
+        first,
+        geometry,
+    })
+}
+
+/// The window a selection names, proved before anything is started for it: listed,
+/// on screen, and owned by a process that says when it started. What every binding
+/// stands on, whatever it later sees the window through.
+struct Found {
+    listed: Vec<WindowFacts>,
+    window: WindowFacts,
+    started_at: u64,
+}
+
+fn found(
+    window_id: u32,
+    windows: &Arc<dyn Windows>,
+    ax: &Rc<dyn crate::ax::Ax>,
+) -> Result<Found, Failure> {
+    let listed = windows.list().map_err(unavailable)?;
     let window = window_server::find(&listed, window_id)
         .ok_or_else(|| {
             Failure::new(
@@ -463,7 +528,7 @@ pub fn select(
 
     owned(&window)?;
 
-    let started_at = selecting.ax.process_started_at(window.pid).ok_or_else(|| {
+    let started_at = ax.process_started_at(window.pid).ok_or_else(|| {
         Failure::new(
             "target_unavailable",
             "the application that owns that window would not say when it started, so a binding \
@@ -472,77 +537,53 @@ pub fn select(
         )
     })?;
 
-    // The surface is asked for in PIXELS — the window's points at the backing scale
-    // of the display it is on — because that is the unit `SCStreamConfiguration`
-    // documents and the window's own frame is in points. It is a request and
-    // nothing downstream trusts it: `transform` measures what really arrived.
-    selecting
-        .stream
-        .start(StreamWindow {
-            id: window_id,
-            width: surface_pixels(window.bounds.w, selecting.facts.scale_factor),
-            height: surface_pixels(window.bounds.h, selecting.facts.scale_factor),
-            pid: window.pid,
-        })
-        .map_err(as_failure)?;
+    Ok(Found {
+        listed,
+        window,
+        started_at,
+    })
+}
 
-    let frames = Rc::new(TargetFrames::new(selecting.stream, gate.clock()));
-    let first = first_frame(&frames, gate)?;
-    let geometry = transform(&first, &window.bounds)?;
-
-    // The binding holds the window now, and its process by its start time: the
-    // identity is read from that process here, never taken from the listing. A
-    // Stop ends the wait, and the request's deadline cuts it short.
+/// What the bound process's code signature proves (protocol 13). The binding holds
+/// the window now, and its process by its start time: the identity is read from
+/// that process here, never taken from the listing. A Stop ends the wait, and the
+/// request's deadline cuts it short.
+fn identity_of(
+    found: &Found,
+    gate: &Gate,
+    selecting: &Selecting<'_>,
+) -> Result<Option<AppIdentity>, Failure> {
     let identity = selecting
         .identities
-        .one(window.pid, gate, selecting.cutoff_ms)
+        .one(found.window.pid, gate, selecting.cutoff_ms)
         .map_err(crate::barred)?;
     same_process(
-        started_at,
-        selecting.ax.process_started_at(window.pid),
-        &window,
+        found.started_at,
+        selecting.ax.process_started_at(found.window.pid),
+        &found.window,
     )?;
+    Ok(identity)
+}
 
-    let (ax_binding, ax_window) = bind_accessibility(selecting.ax, &window);
-
-    let indicator = indicator::Supervisor::start(
+/// The badge over the bound window: no badge, no working in somebody's window.
+fn badge(
+    window: &WindowFacts,
+    gate: &Gate,
+    selecting: &Selecting<'_>,
+) -> Result<indicator::Supervisor, Failure> {
+    indicator::Supervisor::start(
         selecting.launcher,
         selecting.windows.clone(),
         gate,
         selecting.emitter,
         gate.clock(),
         indicator::Watching {
-            window_id,
+            window_id: window.id,
             app: window.app.clone(),
             title: window.title.clone(),
         },
     )
-    .map_err(|reason| Failure::new("control_surface_unavailable", reason))?;
-
-    let target = Target {
-        id,
-        generation,
-        window_id,
-        pid: window.pid,
-        started_at,
-        app: window.app.clone(),
-        title: window.title.clone(),
-        identity,
-        ax_binding,
-        ax_window,
-        siblings: window_server::ids_of(&listed, window.pid),
-        display_id: selecting.display_id,
-        facts: selecting.facts,
-        frames,
-        indicator: Some(indicator),
-        restarts: 0,
-    };
-
-    Ok(Selected {
-        target,
-        first,
-        geometry,
-    })
+    .map_err(|reason| Failure::new("control_surface_unavailable", reason))
 }
 
 /// On X11 a window names its process only through `_NET_WM_PID`, which some
@@ -743,6 +784,24 @@ pub fn live(
     windows: &Arc<dyn Windows>,
     ax: &Rc<dyn crate::ax::Ax>,
 ) -> Result<Live, Failure> {
+    let target = named_target(target, named)?;
+    let window = still_there(target, windows, ax)?;
+    let frame = target.frames.newest().map_err(as_failure)?;
+
+    Ok(Live {
+        window_id: target.window_id,
+        // The window server's bounds as of THIS request, which is what makes
+        // `unmoved` a comparison of where the window was against where it is.
+        geometry: transform(&frame, &window.bounds)?,
+        display_id: target.display_id,
+        facts: target.facts,
+        frames: target.frames.clone(),
+        seq: frame.seq,
+    })
+}
+
+/// The target a request names: this helper's one binding, under that id.
+fn named_target<'a>(target: Option<&'a Target>, named: &str) -> Result<&'a Target, Failure> {
     let target = target.ok_or_else(|| {
         Failure::new(
             "target_unavailable",
@@ -763,7 +822,18 @@ pub fn live(
             ),
         ));
     }
+    Ok(target)
+}
 
+/// Whether a target is still the window that was bound, as far as anything but a
+/// picture of it can say: its process is the one bound, by its start time, and its
+/// window is still listed and on screen. Answers the window as listed now, whose
+/// bounds are where it is.
+fn still_there(
+    target: &Target,
+    windows: &Arc<dyn Windows>,
+    ax: &Rc<dyn crate::ax::Ax>,
+) -> Result<WindowFacts, Failure> {
     // A reused pid never revives a target: the start time is what says this is the
     // same process rather than a later one that happens to have its number.
     if ax.process_started_at(target.pid) != Some(target.started_at) {
@@ -799,18 +869,7 @@ pub fn live(
         ));
     }
 
-    let frame = target.frames.newest().map_err(as_failure)?;
-
-    Ok(Live {
-        window_id: target.window_id,
-        // The window server's bounds as of THIS request, which is what makes
-        // `unmoved` a comparison of where the window was against where it is.
-        geometry: transform(&frame, &window.bounds)?,
-        display_id: target.display_id,
-        facts: target.facts,
-        frames: target.frames.clone(),
-        seq: frame.seq,
-    })
+    Ok(window.clone())
 }
 
 /// The badge is up, or this mutating request is refused.
