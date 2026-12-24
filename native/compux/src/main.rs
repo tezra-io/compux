@@ -4966,7 +4966,7 @@ fn held_before(
     gate: &Gate,
     worker: &Worker,
 ) -> Result<bool, Failure> {
-    let (scene, named) = scene_for(request, worker)?;
+    let (scene, named) = proved_scene(request, worker)?;
     let clock = gate.clock();
     let at = semantic::Looking {
         ax: &worker.ax,
@@ -5006,6 +5006,20 @@ fn bound_scene(target: &target::Target, worker: &Worker) -> Result<semantic::Bou
     })
 }
 
+/// The scene a condition is read in before anything is done, with the binding the
+/// request names proved first, as every request on one is: a window closed,
+/// minimized or bound again since is refused by name and never read. A wait after
+/// input reads [`scene_for`] alone, since the input may have closed the window.
+fn proved_scene(
+    request: &wire::Request,
+    worker: &Worker,
+) -> Result<(semantic::Scene, Option<Rc<ax::Elements>>), Failure> {
+    if let Some(id) = request.target_id.as_deref() {
+        let _live = target::live(worker.target.as_ref(), id, &worker.windows, &worker.ax)?;
+    }
+    scene_for(request, worker)
+}
+
 /// The application a condition reads, and the listing its references name: the
 /// bound window's when the request names this helper's binding, else the
 /// listing's it names, else the one in front.
@@ -5038,7 +5052,9 @@ fn scene_for(
 /// Wait on the tree (protocol 12). Read-only: it sends nothing however long it
 /// looks. Not met by the deadline is an answer, not a failure; met on a condition
 /// that names what matched lists it, with references, in a new observation. A
-/// binding it names is proved first, as every request on one is.
+/// binding it names is proved before the wait, and what was found is drawn in the
+/// window as it is once found: a window that moved while it was read has its rows
+/// where the next click aims.
 fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<Value, Failure> {
     let until = request.until.as_ref().ok_or_else(|| {
         Failure::new(
@@ -5046,9 +5062,7 @@ fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
             "wait_for needs until: the condition to wait for".to_string(),
         )
     })?;
-    let view = view(request, gate, worker)?;
-    let under = semantic_target_id(request, &view);
-    let (scene, named) = scene_for(request, worker)?;
+    let (scene, named) = proved_scene(request, worker)?;
     let (waited, cut) = waited_on(gate, worker, &scene, named.as_deref(), until)?;
 
     let mut payload = json!({
@@ -5067,6 +5081,8 @@ fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
         return Ok(payload);
     };
 
+    let view = view(request, gate, worker)?;
+    let under = semantic_target_id(request, &view);
     let (display, geom, region) = listing_frame(request, &view, gate, worker)?;
     let owner = worker
         .ax
@@ -12472,6 +12488,44 @@ mod tests {
         }
     }
 
+    /// A clock that keeps no time and takes one step the first time anything
+    /// sleeps on it: something that changes while a wait is reading.
+    #[cfg(target_os = "macos")]
+    struct OnFirstSleep {
+        step: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl OnFirstSleep {
+        fn new(step: impl FnOnce() + Send + 'static) -> Arc<OnFirstSleep> {
+            Arc::new(OnFirstSleep {
+                step: std::sync::Mutex::new(Some(Box::new(step))),
+            })
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl gate::Clock for OnFirstSleep {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+
+        fn now_ns(&self) -> u128 {
+            0
+        }
+
+        fn now_mach(&self) -> u64 {
+            0
+        }
+
+        fn sleep(&self, _ms: u64) {
+            let step = self.step.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(step) = step {
+                step();
+            }
+        }
+    }
+
     /// The process that owns window 20.
     #[cfg(target_os = "macos")]
     const SEMANTIC_PID: i32 = 200;
@@ -12580,6 +12634,13 @@ mod tests {
             let reply = serve(&request, &self.gate, &self.emitter, &mut self.worker);
             self.replies.push(reply.clone());
             reply
+        }
+
+        /// Serve one request, and count the accessibility messages it sent.
+        fn counted(&mut self, body: Value) -> (Value, u64) {
+            let before = self.worker.ax.messages();
+            let reply = self.serve(body);
+            (reply, self.worker.ax.messages() - before)
         }
 
         /// Window 20 bound semantic, its badge up, and its controls listed. Answers
@@ -12980,9 +13041,94 @@ mod tests {
         }
     }
 
-    // An action reads its condition before it proves its binding, so the scene it
-    // reads is the binding's the request names, never whatever is bound now: a
-    // window bound again since is refused there too, before anything is read.
+    // A verb with a condition reads it before its input, and proves the binding
+    // the request names before that, as a wait does: a window closed, minimized
+    // or bound again since is refused by name, the condition is never read in it,
+    // and nothing is sent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_verb_proves_its_binding_before_it_reads_its_condition() {
+        for (how, code) in [
+            ("closed", "target_unavailable"),
+            ("minimized", "target_minimized"),
+            ("bound again", "target_unavailable"),
+        ] {
+            let mut session = Semantic::new();
+            let observation = session.listing();
+            match how {
+                "closed" => session.app.vanish(0),
+                "minimized" => session.listed.change(20, |window| window.on_screen = false),
+                _ => {
+                    let again = session.serve(json!({
+                        "action": "select_target", "window_id": 20, "mode": "semantic"
+                    }));
+                    assert_eq!(again["target_id"], json!("t2"), "{again}");
+                }
+            }
+            let press = json!({
+                "action": "press", "target_id": "t1", "observation_id": observation,
+                "element_ref": "e1"
+            });
+            let (plain, proving) = session.counted(press.clone());
+            assert_eq!(plain["error"], json!(code), "{how}: {plain}");
+
+            let mut conditioned = press;
+            conditioned["check"] = json!({
+                "kind": "semantic",
+                "until": {"kind": "appears", "role": "dialog", "timeout_ms": 1}
+            });
+            let (refused, read) = session.counted(conditioned);
+
+            assert_eq!(refused["error"], json!(code), "{how}: {refused}");
+            assert_eq!(refused["receipt"]["dispatch"], json!("not_sent"), "{how}");
+            assert_eq!(read, proving, "{how}: the condition was read in it");
+            assert!(session.app.performed().is_empty(), "{how}");
+        }
+    }
+
+    // A visual wait proves its binding before it waits, and draws what it found
+    // in the window as it is once found: a window that moved during the wait has
+    // its rows where the next listing puts them, and a control outside the window
+    // as it was bound is not dropped for that.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_visual_wait_draws_what_it_found_where_the_window_is_once_found() {
+        let mut session = Semantic::new();
+        session.bind_visual();
+        // Where the button is once the window has moved 300 points right: outside
+        // the window as it was bound, inside it as it is.
+        session
+            .app
+            .change(1, |save| save.frame = Some(frame_at(900.0, 200.0)));
+        let listed = session.listed.clone();
+        let moved = OnFirstSleep::new(move || listed.change(20, |window| window.bounds.x = 300.0));
+        session.app.costs_per_node(0, moved);
+
+        let met = session.serve(json!({
+            "action": "wait_for", "target_id": "t1",
+            "until": {"kind": "appears", "role": "button", "name": "save"}
+        }));
+        assert_eq!(met["met"], json!(true), "{met}");
+        let now = session.serve(json!({"action": "elements", "target_id": "t1"}));
+
+        let save = |reply: &Value| {
+            reply["elements"].as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["label"] == json!("Save"))
+                    .cloned()
+            })
+        };
+        let found = save(&met).expect("the button, in the window as it is now");
+        let listed_now = save(&now).expect("the button, in the next listing");
+        for placed in ["x", "y", "bounds"] {
+            assert_eq!(found[placed], listed_now[placed], "{placed}: {met} {now}");
+        }
+    }
+
+    // An action proves its binding before it reads its condition, and a wait after
+    // its input reads the scene of the binding the request names, never whatever
+    // is bound now: a window bound again since is refused there too, before
+    // anything is read.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_condition_reads_no_scene_for_a_binding_bound_again() {
