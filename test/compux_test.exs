@@ -166,11 +166,35 @@ defmodule CompuxTest do
     end
 
     test "select_target names the window and release_target names nothing", %{cu: cu} do
-      Compux.select_target(cu, 4711)
-      assert_received {:executed, %{"action" => "select_target", "window_id" => 4711}}
+      Compux.select_target(cu, 4711, :visual)
+
+      assert_received {:executed,
+                       %{"action" => "select_target", "window_id" => 4711, "mode" => "visual"}}
 
       Compux.release_target(cu)
       assert_received {:executed, %{"action" => "release_target"}}
+    end
+
+    # v13: the mode is named at every selection, and only one of the two.
+    test "select_target names the mode it binds the window in", %{cu: cu} do
+      Compux.select_target(cu, 4711, :semantic)
+
+      assert_received {:executed,
+                       %{"action" => "select_target", "window_id" => 4711, "mode" => "semantic"}}
+
+      assert_raise FunctionClauseError, fn -> Compux.select_target(cu, 4711, :pixels) end
+      assert_raise FunctionClauseError, fn -> Compux.select_target(cu, 4711, []) end
+      refute_received {:executed, %{"action" => "select_target"}}
+    end
+
+    test "windows lists for a semantic binding when asked", %{cu: cu} do
+      Compux.windows(cu, mode: :semantic)
+      assert_received {:executed, %{"action" => "windows", "mode" => "semantic"} = request}
+      refute Map.has_key?(request, "display")
+
+      assert {:error, reason} = Compux.windows(cu, mode: :semantic, display: 1)
+      assert reason =~ "display"
+      refute_received {:executed, %{"action" => "windows"}}
     end
 
     # The bound window rides on one option, added in one place, so every verb that
@@ -706,6 +730,113 @@ defmodule CompuxTest do
 
       assert {:ok, waited} = Compux.wait_for(cu, %{"kind" => "menu_open", "timeout_ms" => 100})
       assert waited["met"] == false
+
+      assert :ok = Compux.stop(cu)
+    end
+
+    # v13: every row names the application that owns its window, or null where
+    # nothing proved one, and each arrives as the helper wrote it.
+    test "a listing carries each window's application identity" do
+      assert {:ok, cu} = Compux.start(binary_path: @fake)
+
+      assert {:ok, list} = Compux.windows(cu)
+      [fixture, unproved] = list["windows"]
+
+      assert Compux.Protocol.app_identity(fixture) ==
+               {:ok,
+                %{
+                  "bundle_id" => "com.example.fixture",
+                  "team_id" => "A1B2C3D4E5",
+                  "apple" => false
+                }}
+
+      assert Compux.Protocol.app_identity(unproved) == {:ok, nil}
+      assert :ok = Compux.stop(cu)
+    end
+
+    # v13: a listing for a semantic binding names each window's application as any
+    # listing does, and places nothing: no row has a region, and no observation is
+    # minted.
+    test "a semantic listing carries each identity and no place on the screen" do
+      assert {:ok, cu} = Compux.start(binary_path: @fake)
+
+      assert {:ok, list} = Compux.windows(cu, mode: :semantic)
+      [fixture, unproved] = list["windows"]
+
+      assert {:ok, %{"bundle_id" => "com.example.fixture"}} =
+               Compux.Protocol.app_identity(fixture)
+
+      assert Compux.Protocol.app_identity(unproved) == {:ok, nil}
+      refute Map.has_key?(fixture, "region")
+      refute Map.has_key?(unproved, "region")
+      refute Map.has_key?(list, "observation_id")
+
+      assert :ok = Compux.stop(cu)
+    end
+
+    # v13: a selection names the application that owns the window by what its
+    # process's signature proves, and the field reaches the caller as the helper
+    # wrote it.
+    test "a selection carries the bound application's identity" do
+      assert {:ok, cu} = Compux.start(binary_path: @fake)
+
+      assert {:ok, bound} = Compux.select_target(cu, 4711, :visual)
+
+      assert Compux.Protocol.app_identity(bound) ==
+               {:ok,
+                %{
+                  "bundle_id" => "com.example.fixture",
+                  "team_id" => "A1B2C3D4E5",
+                  "apple" => false
+                }}
+
+      assert :ok = Compux.stop(cu)
+    end
+
+    # v13: a semantic selection answers its target_mode and `ax` alone, and no
+    # picture of the window; a reply about the window and the receipt of an action
+    # naming it say the same mode, and one naming none says none; the handshake
+    # says which modes the helper binds in.
+    test "a semantic selection names its target_mode and carries no observation" do
+      assert {:ok, cu} = Compux.start(binary_path: @fake)
+      assert Compux.info(cu).capabilities["target_modes"] == ["semantic", "visual"]
+
+      assert {:ok, bound} = Compux.select_target(cu, 4711, :semantic)
+      assert Compux.Protocol.target_mode(bound) == {:ok, :semantic}
+      assert bound["methods"] == ["ax"]
+      refute Map.has_key?(bound, "observation_id")
+      refute Map.has_key?(bound, "data")
+
+      target = bound["target_id"]
+      assert {:ok, listed} = Compux.elements(cu, target_id: target)
+      assert Compux.Protocol.target_mode(listed) == {:ok, :semantic}
+
+      assert {:ok, waited} =
+               Compux.wait_for(cu, %{"kind" => "menu_open", "timeout_ms" => 100},
+                 target_id: target
+               )
+
+      assert Compux.Protocol.target_mode(waited) == {:ok, :semantic}
+
+      assert {:ok, pressed} =
+               Compux.press(cu, "e1", observation_id: listed["observation_id"], target_id: target)
+
+      assert Compux.Protocol.target_mode(pressed) == {:ok, :semantic}
+
+      assert {:ok, at_display} = Compux.elements(cu)
+      assert {:error, _named_none} = Compux.Protocol.target_mode(at_display)
+
+      assert {:ok, pressed} =
+               Compux.press(cu, "e1", observation_id: at_display["observation_id"])
+
+      assert {:error, _named_none} = Compux.Protocol.target_mode(pressed)
+
+      assert {:ok, rebound} = Compux.select_target(cu, 4711, :visual)
+      assert Compux.Protocol.target_mode(rebound) == {:ok, :visual}
+      assert is_binary(rebound["observation_id"])
+
+      assert {:ok, shot} = Compux.screenshot(cu, target_id: rebound["target_id"])
+      assert Compux.Protocol.target_mode(shot) == {:ok, :visual}
 
       assert :ok = Compux.stop(cu)
     end

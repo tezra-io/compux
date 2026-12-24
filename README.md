@@ -48,18 +48,34 @@ work inside it).
 
 ## One window, bound
 
-`select_target` takes the `id` a `windows` listing gave a window and binds it. Pass
-the `target_id` it answers as `:target_id` from then on, and the helper answers from
-that window's own stream of frames, in that window's own coordinates:
+`select_target` takes the `id` a `windows` listing gave a window and binds it in the
+mode you name. Pass the `target_id` it answers as `:target_id` from then on. Bound
+`:visual`, the helper answers from that window's own stream of frames, in that
+window's own coordinates:
 
 ```elixir
 {:ok, list}  = Compux.windows(cu)
 [window | _] = list["windows"]
-{:ok, bound} = Compux.select_target(cu, window["id"])
+{:ok, bound} = Compux.select_target(cu, window["id"], :visual)
 
 {:ok, shot} = Compux.screenshot(cu, target_id: bound["target_id"])
 :ok = Compux.release_target(cu)
 ```
+
+Bound `:semantic` (protocol 13, macOS), the window is worked in by its controls
+alone: nothing of it is captured, `elements` lists its controls with no points, and
+the verbs on a reference act on them. What it lists serves only requests that name
+its `target_id`. A screenshot, a click or a key on it is refused
+`visual_binding_required` rather than served from a picture. List with
+`Compux.windows(cu, mode: :semantic)` to choose one without reading a display;
+`hello`'s `capabilities["target_modes"]` says which modes the session offers. X11
+binds `:visual` only, and so does a macOS that no longer has the private function
+(`_AXUIElementGetWindow`) a semantic binding names its window through.
+`Compux.Protocol.target_mode/1` reads the mode back from the
+selection, from a screenshot, listing or wait that names the window, or from the
+receipt of an action that names it. A refusal of a read-only request carries no
+mode, and neither does `busy` or a request refused before it is parsed. PROTOCOL.md,
+"Two binding modes".
 
 What binding one buys, and what it costs:
 
@@ -76,6 +92,13 @@ What binding one buys, and what it costs:
 - **An unchanged window is an answer, not a timeout.** A window nobody is touching
   reports idle frames rather than pixels; a check over one comes back stable and
   unchanged, with the picture it was unchanged from.
+- **The application is named by its signature, not its name.** Every `windows`
+  row and the selection's reply carry `identity` (protocol 13): the bundle id, the
+  signing team and whether Apple signed it, as the owning process's code signature
+  proves them, or `nil` where nothing did (on Linux, always). The selection's is
+  read again from the process it bound; read it with
+  `Compux.Protocol.app_identity/1`, and hold a policy on the application to that
+  one. PROTOCOL.md, "Which application owns a window".
 - **Its controls are its own.** `elements` walks from the window's accessibility
   element where exactly one of the application's matched it (`ax_binding: "bound"`),
   and answers `ax_binding_unavailable` rather than listing the whole application's.
@@ -171,7 +194,8 @@ copied once instead.
 
 `ax_messages` says how many accessibility messages the read of the returned list
 sent. On macOS each node is read with one batched message for its role, subrole,
-title, description, enabled state and frame and one for its action names; only a
+title, description, enabled state and frame and one for its action names, which a
+find (`query`) asks only of a node it lists; only a
 node that is listed is asked which of its attributes may be written (one message
 per attribute: macOS has no batched form), what its states read, and — unless it is
 secure — its value. A verb on a reference asks only the one attribute it writes. A value is asked for only
@@ -456,7 +480,8 @@ container, and checks the helper links nothing else).
 macOS requires the user to grant **Screen Recording** (capture) and **Accessibility**
 (input) in System Settings → Privacy & Security. Without Accessibility, synthetic
 input is silently dropped while screenshots still work — `Compux.probe/1` reports
-both grants without prompting so you can tell the user exactly what's missing.
+both grants without prompting so you can tell the user exactly what's missing. A
+window bound `:semantic` needs Accessibility alone: nothing of it is captured.
 
 ## Capture mode
 

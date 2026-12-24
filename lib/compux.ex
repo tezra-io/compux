@@ -52,17 +52,20 @@ defmodule Compux do
 
   ## One window, bound
 
-  `select_target/3` binds a window a `windows/2` listing named and answers a
-  `target_id`. Pass that id to a later call as `:target_id` and the helper answers
-  from that window's own frames, in that window's own coordinates — so a window
-  another one covers is still seen, and a click is refused rather than landing on
-  whatever is in front of it. While a target is held the helper shows an ownership
+  `select_target/4` binds a window a `windows/2` listing named, in the mode you
+  name, and answers a `target_id`. Pass that id to a later call as `:target_id`.
+  Bound `:visual`, the helper answers from that window's own frames, in that
+  window's own coordinates — so a window another one covers is still seen, and a
+  click is refused rather than landing on whatever is in front of it. Bound
+  `:semantic`, it works in the window by its controls alone: nothing of it is
+  captured, and what needs a picture or the person's pointer and keys is refused
+  `visual_binding_required`. While a target is held the helper shows an ownership
   indicator on screen whose Pause and Stop reach it directly; those arrive as
   session events (see `Compux.Transport`).
 
       {:ok, list} = Compux.windows(cu)
       [window | _] = list["windows"]
-      {:ok, bound} = Compux.select_target(cu, window["id"])
+      {:ok, bound} = Compux.select_target(cu, window["id"], :visual)
 
       {:ok, shot} = Compux.screenshot(cu, target_id: bound["target_id"])
       :ok = Compux.release_target(cu)
@@ -436,6 +439,10 @@ defmodule Compux do
   List a display's on-screen windows — app, title, focus, and each window's bounds
   ALREADY EXPRESSED AS A `region` in that display's screenshot space.
 
+  Each row's `identity` (v13) is what the owning process's code signature proves,
+  or `nil`; read it with `Compux.Protocol.app_identity/1`. The name in `app`
+  proves nothing.
+
   Use it for precision. A full screenshot is downscaled so its long edge fits the
   sidecar's size budget, so on a large or ultrawide display the window you care
   about arrives at a fraction of its real size; a `region` crop is rescaled to that
@@ -446,28 +453,58 @@ defmodule Compux do
   Read-only. Needs the same screen-capture permission as `screenshot/2`: window
   titles are withheld from an unpermitted process, so an empty list on a desktop
   that plainly has windows means the grant is missing, not that nothing is open.
+
+  `mode: :semantic` (v13) lists the windows a semantic binding is made from instead:
+  the on-screen windows of every display, front to back, with no `region`, no
+  `observation_id` and nothing captured to measure one, and no `:display`. A
+  `title` there is still the one Screen Recording gates, so it may be `""`; the
+  binding never needs it.
   """
   @spec windows(t(), keyword()) :: response()
   def windows(%__MODULE__{} = cu, opts \\ []) do
-    run(cu, put_display(%{"action" => "windows"}, opts), opts)
+    params =
+      %{"action" => "windows"}
+      |> put_display(opts)
+      |> maybe_put("mode", wire_name(Keyword.get(opts, :mode)))
+
+    run(cu, params, opts)
   end
 
   @doc """
-  Bind ONE window, by the `id` a `windows/2` listing gave it.
+  Bind ONE window, by the `id` a `windows/2` listing gave it, in `mode` (v13):
 
+    * `:semantic` — by its controls alone. Nothing of the window is captured, no
+      point in it is handed out, and nothing moves the person's pointer or keys:
+      `elements`, `wait_for` and the verbs on a reference work in it, and anything
+      that needs a picture or a point is refused `visual_binding_required`. Exactly
+      one of the application's accessibility windows must name the window's id
+      (`ax_binding_unavailable` otherwise), which needs Accessibility alone. X11,
+      which binds visual only, refuses it `semantic_binding_unavailable`, and so
+      does a macOS that no longer has `_AXUIElementGetWindow`, the private
+      function that names an accessibility window's id.
+    * `:visual` — by its pixels too, from its own stream of frames.
+
+  A session that binds no window refuses either mode `target_binding_unavailable`.
   The reply carries the `target_id` to pass as `:target_id` from then on, the
-  window's `app` and `title`, the `methods` this binding really offers
-  (`foreground_hid`, plus `ax` where exactly one of the application's accessibility
-  windows matched this one), `ax_binding`, and a first observation of the window.
+  `target_mode` (`Compux.Protocol.target_mode/1`), the window's `app` and `title`,
+  the `identity` its process's signature proves, read again from the bound process
+  (v13, `Compux.Protocol.app_identity/1`), the `methods` this binding really offers
+  (`ax` alone on a semantic binding; on a visual one `foreground_hid`, plus `ax`
+  where exactly one of the application's accessibility windows matched this one),
+  `ax_binding`, and for a visual binding a first observation of the window. A
+  screenshot, listing or wait naming the window, and the receipt of an action
+  naming it, carry its `target_mode` too, read by the same function.
 
-  One target per helper: selecting again replaces it. A bound window is watched, so
-  an action that names one is refused rather than run when the window has gone,
-  been minimized, moved since the image was taken, or — for a click — been covered
-  by something else.
+  One target per helper: selecting again replaces it, and moving to the other mode
+  is selecting again. A bound window is watched, so an action that names one is
+  refused rather than run when the window has gone, been minimized, moved since the
+  image was taken, or — for a click — been covered by something else.
   """
-  @spec select_target(t(), non_neg_integer(), keyword()) :: response()
-  def select_target(%__MODULE__{} = cu, window_id, opts \\ []) when is_integer(window_id) do
-    run(cu, %{"action" => "select_target", "window_id" => window_id}, opts)
+  @spec select_target(t(), non_neg_integer(), :semantic | :visual, keyword()) :: response()
+  def select_target(%__MODULE__{} = cu, window_id, mode, opts \\ [])
+      when is_integer(window_id) and mode in [:semantic, :visual] do
+    params = %{"action" => "select_target", "window_id" => window_id, "mode" => wire_name(mode)}
+    run(cu, params, opts)
   end
 
   @doc "Release the bound window, with its capture stream and its indicator. Idempotent."

@@ -1,13 +1,19 @@
-# The compux wire, protocol 12
+# The compux wire, protocol 13
 
 This is the contract between a caller (`Compux.Protocol`, and the Fermix engine above it) and the `compux`
-sidecar, for what protocol 12 adds and changes. Everything protocol 11 had and this page does not mention is
+sidecar, for what protocols 12 and 13 add and change. Everything protocol 11 had and this page does not mention is
 unchanged: the tagged frames, the generations, `mutation_seq`, `deadline_ms`, observations, bound targets and the
 `check` kinds `image` and `none`. The README describes the protocol-11 surface in prose.
 
 Protocol 12 is M86 stage P2: the model's surface, defined once for macOS and Linux. The macOS build answers all of
 it. The Linux build answers the same wire through AT-SPI from M86 L1, all but `inspect`, and binds a window on X11
 only (M86 L3, §1.2). The refusals only Linux answers are named here with the rest.
+
+Protocol 13 is M119's: every `windows` row and every `select_target` reply names the application that owns the
+window by what the owning process's code signature proves (§10.1), and `select_target` binds a window in the mode
+its caller names, by its controls alone or in its pixels too (§10.2). It adds `identity`, the request argument
+`mode`, `target_modes`, and `target_mode` on every reply about the bound window and every receipt of an action
+naming it (§10.2), and two refusals.
 
 Every example is one JSON line on the wire, shown wrapped. Envelope fields (`sidecar_generation`,
 `session_generation`, `authorization_generation`, `mutation_seq`, `deadline_ms`) are left out of the examples where
@@ -16,17 +22,18 @@ they are as protocol 11 had them.
 ## 1. `hello`
 
 ```json
-{"type":"response","request_id":"h1","ok":true,"protocol_version":12,"compux_version":"0.12.1",
+{"type":"response","request_id":"h1","ok":true,"protocol_version":13,"compux_version":"0.13.0",
  "actions":["screenshot","left_click","right_click","double_click","mouse_move","left_click_drag","scroll",
             "type","key","wait","inspect","wait_for_change","paste","elements","windows","press","set_value",
             "focus","select","toggle","expand","collapse","scroll_to","wait_for","select_target","release_target"],
  "capabilities":{"input_methods":["foreground_hid","ax"],"controls":["pause","resume","release"],
                  "observations":{"max":3,"ttl_ms":30000},"targets":true,
-                 "capture_methods":["display","window"],"indicator":"present"},
+                 "target_modes":["semantic","visual"],"capture_methods":["display","window"],
+                 "indicator":"present"},
  "sidecar_generation":"7c1e…","session_generation":1}
 ```
 
-- `protocol_version` is 12. A library at 12 refuses any other sidecar, as before.
+- `protocol_version` is 13. A library at 13 refuses any other sidecar, as before.
 - `actions` lists only what this build can do (protocol 11 rule, M86 F1).
   - **macOS:** the list above.
   - **Linux:** the list above without `inspect`. A request for `inspect` is `unknown_action`: a Linux session does
@@ -35,6 +42,9 @@ they are as protocol 11 had them.
     true and `capture_methods` is `["display","window"]`. Elsewhere `targets` is false, `capture_methods` is
     `["display"]` at most, and a `select_target` sent anyway is `target_binding_unavailable`. `indicator` says
     whether the X11 badge, `compux-indicator-x11`, is beside the helper.
+- `target_modes` lists the modes `select_target` binds a window in on this session (§10.2): `["semantic","visual"]`
+  on macOS, `["visual"]` on X11 and on a macOS without `_AXUIElementGetWindow` (§10.2), and `[]` wherever
+  `targets` is false.
 - A Linux helper started with no display of its own takes the session's `DISPLAY`, `WAYLAND_DISPLAY` and
   `XAUTHORITY` from the user manager, as values; it never writes them into its environment. Its X connection is made
   to that display with that authority, so an adopted display is reached as the helper's own.
@@ -105,7 +115,7 @@ they are as protocol 11 had them.
 - **The windows.** `windows` reads the window manager's `_NET_CLIENT_LIST_STACKING`, front to back, at most 512
   clients (a longer list is refused, never cut). A window's `bounds` are what the person sees: the client's
   rectangle less the shadow GTK draws inside it (`_GTK_FRAME_EXTENTS`), plus the frame the window manager draws
-  around it (`_NET_FRAME_EXTENTS`). Its process is its `_NET_WM_PID`.
+  around it (`_NET_FRAME_EXTENTS`). Its process is its `_NET_WM_PID`, and its `identity` is `null` (§10).
 - **The binding** is the window's X id, the X connection that watches it from the moment it is bound, and its
   process with that process's start time. A window that names no process (no `_NET_WM_PID`, as a Qt popup) is
   refused `target_binding_unavailable`, and so is one whose process, read again once the watch holds it, is not
@@ -592,7 +602,9 @@ still comes from the action's own read-back.
 ```
 
 Read-only: no `mutation_seq`, no receipt, no `check`. Takes `observation_id` (needed by the `element_ref` kinds),
-`region`, `target_id`, `display` like `elements`.
+`region`, `target_id`, `display` like `elements`. One that names a `target_id` proves that binding before it waits
+and, met or not, notes the window as a listing of it does (`target_id`, `target_mode`, `children`, §10.2); what a met
+one lists is drawn in the window as it is once found.
 
 Met:
 
@@ -730,7 +742,8 @@ A pointer action by `element_ref` (`left_click` and the rest) needs only `bounds
 
 ## 7. Refusals
 
-Every `error` code protocol 12 answers. "Linux" marks the ones only the Linux build answers.
+Every `error` code protocol 13 answers; protocol 13 adds `visual_binding_required` and
+`semantic_binding_unavailable` (§10.2). "Linux" marks the ones only the Linux build answers.
 
 **Frames and arguments**
 
@@ -740,13 +753,13 @@ Every `error` code protocol 12 answers. "Linux" marks the ones only the Linux bu
 | `untagged_frame` | A line with no `type` (protocol 6); answered in the `ack` family. |
 | `unknown_frame_type` | A `type` this wire does not have. |
 | `request_too_large` | A line over 65 536 bytes; never correlated. |
-| `unknown_field` | A field this action does not take, or a retired one (`screenshot_after`). |
+| `unknown_field` | A field this action does not take, or a retired one (`screenshot_after`); `mode` on any action but `select_target` and `windows`, whatever it holds (§10.2). |
 | `unknown_action` | An action this build does not have. |
 | `observation_required` | An addressed action, or `type`/`elements` with `element_ref`/`root`, without `observation_id`. |
 | `element_required` | A verb on a reference without `element_ref`. |
 | `addressing_conflict` | A point and `element_ref` on one request. |
 | `check_unsupported` | A check on an action that dispatches no input, a string `semantic` check on an action that named no control, or a malformed check object. |
-| `invalid_argument` | A wrong value: an unknown scope, an empty query, a refused combination, a bad `until`, `toggle` without a boolean `on`, `type` without `text`, a `scroll` `amount` that is not a whole number from 1 to 50 (the most notches one scroll turns; nothing sent, never turned down to the cap); on Linux, `set_value` on a control that takes a number with text that is no finite number (nothing sent). |
+| `invalid_argument` | A wrong value: an unknown scope, an empty query, a refused combination, a bad `until`, `toggle` without a boolean `on`, `type` without `text`, `select_target` without a `mode` or with one that is neither `semantic` nor `visual`, a semantic `windows` or `select_target` that names a `display`, a `scroll` `amount` that is not a whole number from 1 to 50 (the most notches one scroll turns; nothing sent, never turned down to the cap); on Linux, `set_value` on a control that takes a number with text that is no finite number (nothing sent). |
 
 **The gate**
 
@@ -775,18 +788,20 @@ Every `error` code protocol 12 answers. "Linux" marks the ones only the Linux bu
 
 | Code | When |
 |---|---|
-| `target_unavailable` | The bound window is gone, or the `target_id` is not the one bound. On Linux (X11) also a window destroyed after it was bound, whatever window has its id now, and a window whose process would not say when it started. |
+| `target_unavailable` | The bound window is gone, or the `target_id` is not the one bound. At `select_target` also a window whose process quit while it was being bound (§10.1). On a semantic binding also a window whose accessibility window names nothing now, or whose id the window server lists for another process (§10.2). On Linux (X11) also a window destroyed after it was bound, whatever window has its id now, and a window whose process would not say when it started. |
 | `target_minimized` | The bound window is minimized. |
 | `target_obstructed` | A pixel action on the bound window where something covers that point. |
 | `control_surface_unavailable` | No ownership badge is running for a mutation on a bound window: on Linux, `compux-indicator-x11` is not beside the helper, or it exited (§1.2). |
-| `ax_binding_unavailable` | The bound window has no accessibility element to list from. |
-| `target_binding_unavailable` | Linux: `select_target` on a session that can bind no window (any but X11's), on an X11 window that names no process (`_NET_WM_PID`), or on one whose process or title is no longer what `windows` listed. |
+| `ax_binding_unavailable` | The bound window has no accessibility element to list from. At a semantic `select_target`, not exactly one of the application's accessibility windows names the window's id, and nothing is bound; on a semantic binding, its accessibility window refuses to answer or does not answer in time: the grant withdrawn, or the application hung (§10.2). |
+| `visual_binding_required` | A request naming a semantic binding that needs a picture of the window, a point in one, or the person's pointer and keys (§10.2). Nothing captured, nothing sent. |
+| `semantic_binding_unavailable` | A semantic `select_target` or `windows` where no window is bound semantic: on X11, which binds a window visual only, and on a macOS without `_AXUIElementGetWindow` (§10.2). |
+| `target_binding_unavailable` | Linux: `select_target`, or a semantic `windows`, on a session that can bind no window (any but X11's); `select_target` on an X11 window that names no process (`_NET_WM_PID`), or on one whose process is no longer what `windows` listed. |
 
 **Controls**
 
 | Code | When |
 |---|---|
-| `stale_element` | The reference names nothing now: its process quit or its pid was reused, it is gone, its role changed, it did not answer in time, or the reply listed no such reference; on Qt, the control at that place no longer has the label it was listed with; or the request names a target and the reference was listed without that window bound (§4.8). Nothing sent. |
+| `stale_element` | The reference names nothing now: its process quit or its pid was reused, it is gone, its role changed, it did not answer in time, or the reply listed no such reference; on Qt, the control at that place no longer has the label it was listed with; or the request names a target and the reference was listed without that window bound (§4.8); or the reference, or the listing named as an `observation_id`, was listed under a semantic binding and the request does not name that binding's `target_id` (§10.2). Nothing sent. |
 | `element_disabled` | The control reads disabled. Nothing sent. |
 | `ax_action_unsupported` | The control has no route for this verb. Nothing sent, nothing clicked instead. |
 | `state_unreadable` | A verb could not read the state it acts from, so it could not decide whether or how to act. Nothing sent. That state is a toggle's or an expander's; on Linux also a scroll bar's range (or one that reads as no range), a field's selection or caret before `type`, and an item's place in its container before `select`. On Linux the reads before a write are held to the verb's own time: reads that use it up end the verb here too. |
@@ -916,7 +931,7 @@ whose open files cannot be listed is taken as one); its fields are counted (`AXN
 
 ```json
 {"type":"request","request_id":"o-start","action":"observe_start","params":{"apps":["fixture_gtk3.py","Chromium"]}}
-{"type":"ack","action":"observe_start","ok":true,"protocol_version":12}
+{"type":"ack","action":"observe_start","ok":true,"protocol_version":13}
 {"type":"event","v":1,"ts":1763130000000,"seq":1,"boot_id":"compux-4711-…","kind":"app.activated",
  "app":{"bundle_id":"fixture_gtk3.py","name":"fixture_gtk3.py","pid":4711}}
 {"type":"event","v":1,"ts":1763130000004,"seq":2,"boot_id":"compux-4711-…","kind":"window.focused",
@@ -998,3 +1013,224 @@ whose open files cannot be listed is taken as one); its fields are counted (`AXN
   (`GetConnectionUnixProcessID`, `/proc/<pid>/exe`), and no change to the session: an application whose toolkit publishes no tree (Qt without
   `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`, a Chromium or Electron one without its switches, a GTK 4 one started before
   the bus) is not switched on, and records nothing.
+
+## 10. A window, as protocol 13 binds it
+
+### 10.1 Which application owns a window
+
+A window's `app` is the name its process shows, and any process can show any name. Protocol 13 adds what the owning
+process's code signature proves, as `identity`, to every `windows` row and to the `select_target` reply:
+
+```json
+{"type":"response","request_id":"w1","ok":true,
+ "windows":[{"id":4711,"app":"Calendar","title":"Calendar","focused":true,"region":{"x":0,"y":25,"w":1280,"h":775},
+             "identity":{"bundle_id":"com.apple.iCal","team_id":null,"apple":true}},
+            {"id":4802,"app":"Xcode","title":"main.rs","focused":false,"region":{"x":200,"y":60,"w":1080,"h":740},
+             "identity":{"bundle_id":"com.apple.dt.Xcode","team_id":"59GAB85EFG","apple":false}},
+            {"id":4810,"app":"Calendar","title":"Calendar","focused":false,"region":{"x":90,"y":90,"w":640,"h":480},
+             "identity":null}],
+ "observation_id":"7c1e-3",…}
+{"type":"response","request_id":"s1","ok":true,"target_id":"t1","target_generation":1,"window_id":4711,
+ "app":"Calendar","title":"Calendar","identity":{"bundle_id":"com.apple.iCal","team_id":null,"apple":true},
+ "target_mode":"visual","methods":["foreground_hid","ax"],"ax_binding":"bound","observation_id":"7c1e-4",…}
+```
+
+The third window calls itself Calendar too, and its process proved nothing.
+
+| Field | Meaning |
+|---|---|
+| `bundle_id` | The `CFBundleIdentifier` of the Info.plist the signature seals. `null` for code that is no bundle (a command-line tool). |
+| `team_id` | The team that signed the code, only where Apple vouches for it (below). `null` only for Apple's own code, whose `apple` is then `true`. |
+| `apple` | The code satisfies `anchor apple`: Apple signed it as its own, as it signs the system's applications. A Mac App Store or Developer ID signature is `false`, Apple's applications from the Mac App Store included (Xcode answers its team). |
+
+- **How it is read (macOS).** From the process, by its pid: the Security framework finds the code the process runs
+  and validates it dynamically, the code directory on disk (the Info.plist included) against the hash the kernel
+  loaded the process under, with no network access, so no revocation is checked online. Then `anchor apple` is
+  checked, the signing information read, and a team it names checked against Apple's requirement for that team
+  (below). Nothing is taken from a title, a name, a path or LaunchServices. The
+  no-network flag (`kSecCSNoNetworkAccess`) is assumed to be accepted on macOS 13, the oldest system the helper
+  supports; a system that refused it would fail every check and answer `null`, never reach the network.
+- **Apple or a team Apple vouches for.** An identity is sent only where the code satisfies `anchor apple` or carries
+  a team id Apple vouches for. Validity alone does not vouch for a team: a certificate anyone can make for themselves
+  may name any team in its subject OU. So a team id is reported only where the code also satisfies
+  `anchor apple generic and (certificate leaf[field.1.2.840.113635.100.6.1.9] or certificate leaf[subject.OU] =
+  "<team_id>")`, checked with no network access: its leaf certificate chains to Apple's root and is either one Apple
+  issued to that team, whose OU names it (Developer ID, and Apple's development and distribution certificates), or
+  Apple's own Mac App Store signing certificate, which signs the app Apple published under the team id it seals.
+  Only an id of exactly ten characters, A–Z and 0–9, is put into the requirement; any other is not reported. An
+  ad-hoc signature is valid, and seals whatever bundle id its author typed, so it proves nothing; it has no
+  certificate, so it never meets a team's requirement either. The `bundle_id` of any identity was therefore sealed
+  by Apple or by a team Apple issued a certificate to.
+- **`null`** means nothing was proved, and a policy reads it as unknown, never as a match. It is `null` where:
+  - the signature cannot be read or is not valid: unsigned code, code that is not what its signature seals, an
+    application updated on disk since it started (until it starts again);
+  - neither Apple nor a team Apple vouches for backs it: an ad-hoc signature, as a locally built program carries,
+    or a certificate Apple did not issue, whatever team it names;
+  - the check of a team's requirement failed for any reason but the code not meeting it;
+  - an id is not one an identifier can be (empty, longer than 255 bytes, or anything but printable ASCII). An id is
+    never altered to fit, and never sent without the rest;
+  - the window names no process;
+  - its process's read had not answered 500 ms into the request, or by the request's deadline if that came first
+    (a disk that does not answer);
+  - a read of its process from an earlier request is still running, or 64 reads were when it was asked;
+  - on Linux (X11), always. A window's `_NET_WM_PID` and `WM_CLASS` are properties its client writes for itself, and
+    nothing the X server holds ties a window to code that can be checked, so an identity read from them would be the
+    name again.
+- **Per request.** A listing reads each distinct process once, all at the same time, and keeps nothing for the next
+  request: a pid is reused. It waits at most 500 ms for its identities, less where the request's `deadline_ms` ends
+  first, and then answers, a row not yet proved `null`. A Stop (or a pause) ends the wait, and the listing or the
+  selection is refused `cancelled`. A process is read by one read at a time: while one runs, a later request answers
+  it `null` and starts no other, so a process whose read never returns holds one read, not every identity.
+- **At selection** the identity is read again, from the bound process, once the binding holds the window and that
+  process's start time; a row's `identity` is what was true when it was listed. A process that is no longer the one
+  the binding took once its identity has been read (it quit, and its pid may be another's) is refused
+  `target_unavailable`, and nothing is bound. A policy on the application holds to the `select_target` reply's
+  `identity`.
+- **What it does not prove.** Dynamic validity proves the program the process runs, its main executable as the
+  kernel loaded it; it does not prove what that program reads or lets in after:
+  - bundle resources it loads as data, which may have been changed since it was signed (a modified Electron
+    `app.asar` leaves the signature valid);
+  - libraries injected into an application built without the hardened runtime and library validation, which run
+    under its identity;
+  - what an Apple-signed host runs for others: `apple: true` is as true of a script interpreter Apple signs as of
+    Calendar, whoever wrote the script it runs;
+  - a program replaced in place: a process that execs another keeps its pid and its start time, so an identity read
+    before the exec is not read again and the fence at selection cannot see it. Reading by audit token would close
+    this, but no route an unprivileged helper may take leads from a pid to one.
+
+  No field says any of these; a policy that needs them needs more than `identity`.
+
+### 10.2 Two binding modes
+
+`select_target` names the mode it binds the window in, every time. A selection with no `mode`, or with one that is
+neither `"semantic"` nor `"visual"`, is `invalid_argument` and binds nothing: what may be done in somebody's window
+is decided where it is bound, never by a default. The binding keeps its mode for its life; another mode is another
+selection, which replaces the binding as any selection does.
+
+- **`visual`** is the binding protocol 11 made: a stream of the window's frames, a first observation of it, and
+  pixel actions in its coordinates, as §1.2 and the README's "One window, bound" describe.
+- **`semantic`** works in the window by its controls alone. Nothing of it is captured, no stream is started for it,
+  no display is read, and no observation is minted at selection; the person's pointer and keys are never moved for
+  it. Its `methods` are `["ax"]`.
+
+```json
+{"type":"request","request_id":"s1","action":"select_target","window_id":4711,"mode":"semantic"}
+{"type":"response","request_id":"s1","ok":true,"target_id":"t1","target_generation":1,"window_id":4711,
+ "app":"Calendar","title":"Calendar","identity":{"bundle_id":"com.apple.iCal","team_id":null,"apple":true},
+ "target_mode":"semantic","methods":["ax"],"ax_binding":"bound","children":[],…}
+```
+
+A visual selection answers as §10.1's does, with `"target_mode":"visual"` and its observation. The mode is named
+`mode` where a request asks for it and `target_mode` where a reply reports it, and these report it:
+
+- the selection, beside `target_id` and `target_generation`;
+- every reply that notes the bound window, beside its `target_id` and `children`: a `screenshot`, an `elements`
+  listing or drill, a `wait_for` met or not, and an action's `image` check, each naming that window's `target_id`;
+- the receipt of every action naming the bound window, the ones it refuses included.
+
+Nothing else does. A refused read-only request has no receipt to carry it, and a request the reader answers
+before it reaches the binding, `busy` or a line refused as it is parsed, gets a `not_sent` receipt with no mode.
+
+`hello`'s `capabilities.target_modes` says which modes this session binds in:
+
+| Session | `target_modes` |
+|---|---|
+| macOS | `["semantic","visual"]` |
+| macOS without `_AXUIElementGetWindow` (below) | `["visual"]` |
+| Linux, X11 | `["visual"]` |
+| Linux, any other session | `[]`, with `targets` false |
+
+**What a semantic binding proves without a frame.** Everything a visual binding proves of whose window it is, and
+nothing it proves with a picture:
+
+- **The process and the window.** At selection and before every request naming it, the window's process is the one
+  bound, by its start time, and the window is listed under its id for that process and on screen. A minimized window
+  is not bound, and a bound one that is minimized is `target_minimized` until it is back.
+- **The exact window.** At selection exactly one of the application's accessibility windows names the window's
+  id: macOS's `_AXUIElementGetWindow` answers, for an accessibility window, the window server's id of the window it
+  is, and a visual binding's accessibility window is matched the same way. No title or frame is compared, so two
+  windows of one application at one frame and with no title are told apart, and a semantic binding needs the
+  Accessibility grant alone, never Screen Recording. Anything but exactly one, an application that refuses the
+  read or does not answer it in time included, and a request whose deadline comes before every one is read, is
+  `ax_binding_unavailable`, its detail says which, and nothing is bound: a semantic binding is nothing but its
+  controls, so it never binds with `ax_binding: "unavailable"` as a visual one may. A window left unread refuses
+  only when none matched, and once one has matched only a second match or the deadline refuses. The detail sends
+  the caller to mode visual only where no accessibility window names the window, several do, or one names no window
+  at all; never for a missing grant or a busy application.
+- **Still that window.** Before every request naming it, the accessibility window it was bound through still
+  answers. One that names nothing now (the window closed, whatever window has its id since) is
+  `target_unavailable`, and so is a window whose id the window server now lists for another process. One that
+  refuses or does not answer in time is `ax_binding_unavailable`: the Accessibility grant was withdrawn, or the
+  application is not responding. Every request proves the binding again, so that refusal lasts as long as its
+  cause: once the grant is back or the application answers again, the same `target_id` works again. A closed
+  window, or an id another process's window has now, is gone for good; select again.
+- **Who owns it.** The `identity` is read again from the bound process, as §10.1 says and within its limits: the
+  request's deadline cuts the wait short, and a Stop ends it, the selection refused `cancelled` with nothing bound.
+- **The person sees it, and can stop it.** The badge is over the window, and a mutation is refused
+  `control_surface_unavailable` without it, as for a visual binding. Its Pause and Stop reach the same gate: Stop
+  installs the barrier and is reported as `operator_stop` with the new `authorization_generation`, and the next verb
+  is `paused`, nothing sent.
+
+**What each mode serves on the bound window** (a request naming its `target_id`):
+
+| Request | `semantic` | `visual` |
+|---|---|---|
+| `elements` without a `region`, `wait_for`, the verbs on a reference (§4), `type` with `element_ref`, checks `none` and `semantic` (with `until` or without) | yes; no row it lists carries `bounds`, `x` or `y`, whatever `observation_id` the request names, and no control is left out for having no point | yes |
+| `screenshot`, the clicks, `mouse_move`, `left_click_drag`, `scroll` (at a point or by `element_ref`), `key`, `paste`, `type` without `element_ref`, `inspect`, an `image` check, an `elements` `region`, and any other action that takes a `target_id` | `visual_binding_required`, nothing captured or sent | yes |
+
+`wait_for_change`, `wait` and `windows` take no `target_id` in either mode: one that names a binding is
+`unknown_field`, before the binding is looked at.
+
+A request on a semantic binding is never served by starting a capture and never moves the pointer in place of a
+verb: the refusal names what needed a picture, and says to work by control or select the window again with mode
+`visual`. The receipt of an action naming the bound window carries the binding's `target_mode`, a refusal's
+included, as the list above says:
+
+```json
+{"type":"response","request_id":"r4","ok":false,"error":"visual_binding_required",
+ "detail":"left_click needs a picture of the window or the person's pointer and keys, and Calendar — Calendar is …",
+ "receipt":{"dispatch":"not_sent","target_mode":"semantic",…}}
+{"type":"response","request_id":"r5","ok":true,…,
+ "receipt":{"dispatch":"sent","input_method":"ax","target_mode":"semantic",…}}
+```
+
+`mode` is `unknown_field` on every action but `select_target` and `windows`, whatever value it holds: a request on a
+bound window is held to the mode it was bound in, and naming one there would read as a switch that does not happen. A
+semantic binding holds only the requests that name it: one with no `target_id` is the display-level path, as before,
+whatever is bound. What was listed under a semantic binding is that binding's alone: the listing, named as an
+`observation_id`, and every reference in it serve only a request naming the same `target_id`. A request naming none
+would reach those controls at the display, with the person's pointer, and one naming the window bound again was never
+shown them, so either is `stale_element`, nothing sent. Listings made at the display or under a visual binding are
+used as before.
+
+**Listing for a semantic binding.** `windows` takes `mode` too. Without it, or with `"visual"`, it is the listing
+protocol 11 had, rows with a `region` on one display and an observation. With `"semantic"` it lists from the window
+server alone, the listing `select_target` binds from: the on-screen windows a person works in, of every display,
+front to back, at most 40. A row is `id`, `app`, `title`, `focused` and `identity`, with no `region`, and the reply has
+no `observation_id`: no display is read and nothing is captured. `title` is still the window server's name for the
+window, which macOS leaves empty for another process's window without Screen Recording, so it may be `""` here, in
+the selection's reply and in the sentences that name the window; the binding never needs it. Its identities are read as any listing's are
+(§10.1), within the same wait, and a Stop ends it `cancelled`. A window server that will not list its windows is
+answered as the visual listing answers it, a code that begins `enumerate windows:`. A semantic listing, or a semantic
+`select_target`, that names a `display` is `invalid_argument`, and nothing is bound; `"display":null` names none.
+
+```json
+{"type":"request","request_id":"w1","action":"windows","mode":"semantic"}
+{"type":"response","request_id":"w1","ok":true,
+ "windows":[{"id":4711,"app":"Calendar","title":"Calendar","focused":true,
+             "identity":{"bundle_id":"com.apple.iCal","team_id":null,"apple":true}}],…}
+```
+
+**X11.** No window is bound or listed semantic. A semantic `select_target` or `windows` is
+`semantic_binding_unavailable`, and the window manager is not asked: what proves an X11 binding is still the window
+bound (the watch on its destruction, its id given to another window, its process read again once watched, §1.2)
+lives in its Composite stream, and a binding with no stream could not tell its window from the next one given its
+id. On a Linux session that binds no window at all, a semantic `select_target` and a semantic `windows` are both
+`target_binding_unavailable`, as every selection there is.
+
+**macOS: a private function.** The exact window is read through `_AXUIElementGetWindow`, which Apple does not
+document and a macOS update can remove. The helper looks it up when it starts rather than linking it, so a macOS
+without it still runs the helper, and binds no window semantic: `target_modes` is `["visual"]`, and a semantic
+`select_target` or `windows` is `semantic_binding_unavailable`, the window server not asked. A visual binding is
+still made, from the window's pixels as always, but its accessibility window is matched the same way, so it binds
+with `ax_binding: "unavailable"` and `methods` `["foreground_hid"]`.

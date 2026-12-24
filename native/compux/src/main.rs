@@ -106,6 +106,10 @@ mod control;
 /// what — behind a trait, so every rule a bound target lives by is a pure function.
 mod window_server;
 
+/// Which application owns a window (protocol 13): what its process's code
+/// signature proves, read per request behind a trait and bounded above it.
+mod app_identity;
+
 /// One window's frames: the `WindowFrames` seam, the after-action fence, the memory
 /// budget, and the ScreenCaptureKit stream that really produces them.
 mod window_frames;
@@ -216,7 +220,14 @@ mod badge_area;
 /// `wait_for` and a check's `until` wait on the tree and never send input; every
 /// receipt of input that went out names the dialogs, alerts, menus and popups open
 /// after it. See `PROTOCOL.md`, `mod roles` and `mod semantic`.
-const PROTOCOL_VERSION: u32 = 12;
+///
+/// v13 (M119): which application owns a window. Every `windows` row, and a
+/// `select_target` reply, carries `identity`: the bundle id, signing team and
+/// whether Apple signed it, as the owning process's code signature proves them
+/// (validated by pid, never read from a title or a display name), or null where
+/// nothing proved one. A selection reads it again from the process it bound. See
+/// `PROTOCOL.md` §10 and `mod app_identity`.
+const PROTOCOL_VERSION: u32 = 13;
 
 /// The capture-stall self-reap (EX_TEMPFAIL), and NOTHING else.
 ///
@@ -490,6 +501,9 @@ struct Worker {
     /// The window server, shared with the indicator's watch thread — which is why
     /// this one is an `Arc` where the others are `Rc`.
     windows: Arc<dyn window_server::Windows>,
+    /// What proves which application owns a window: read for every `windows` row,
+    /// and again for the window a selection binds.
+    identities: app_identity::Reader,
     /// What starts the ownership badge. Read for `hello` (is it in the bundle at
     /// all) and used at every selection.
     launcher: Arc<dyn indicator::Launcher>,
@@ -553,6 +567,18 @@ fn windows_of(_pixels: &Pixels) -> Arc<dyn window_server::Windows> {
     Arc::new(window_server::Real::new())
 }
 
+/// What proves which application owns a window: its process's code signature.
+#[cfg(target_os = "macos")]
+fn signatures_of() -> Arc<dyn app_identity::Signatures> {
+    Arc::new(app_identity::Real)
+}
+
+/// Nothing an X11 window manager holds proves it (PROTOCOL.md §10).
+#[cfg(not(target_os = "macos"))]
+fn signatures_of() -> Arc<dyn app_identity::Signatures> {
+    Arc::new(app_identity::Unproven)
+}
+
 /// What starts the badge: on Linux it draws on this process's display, which may
 /// be one taken from the user manager.
 #[cfg(target_os = "linux")]
@@ -584,6 +610,7 @@ fn run_worker(
         ax: Rc::new(reader(&endpoint)),
         frames: Rc::new(Screen::of(&pixels)),
         windows: windows_of(&pixels),
+        identities: app_identity::Reader::new(signatures_of()),
         launcher: launcher_of(&endpoint),
         displays: Rc::new(RealDisplays::of(&pixels)),
         target: None,
@@ -639,20 +666,34 @@ fn serve(
     emitter: &capture::Emitter,
     worker: &mut Worker,
 ) -> Value {
+    let target_mode = target_mode(request, worker);
     if let Err(refusal) = gate.admit(request) {
         return wire::error_response(
             gate.envelope(),
             &request.request_id,
             refusal.code(),
             Some(refusal.detail().to_string()),
-            receipt(request, &gate::Dispatched::default(), None),
+            receipt(request, &gate::Dispatched::default(), None, target_mode),
         );
     }
 
     let outcome = handle(request, gate, emitter, worker);
     let done = gate.finish();
     let surfaces = surfaces_after(request, &done, worker);
-    reply(request, gate, outcome, done, surfaces)
+    reply(request, gate, outcome, done, surfaces, target_mode)
+}
+
+/// The binding a request names, when this helper holds it under that id: `None`
+/// where it names none, or names one this helper does not hold.
+fn named_binding<'a>(request: &wire::Request, worker: &'a Worker) -> Option<&'a target::Target> {
+    let target = worker.target.as_ref()?;
+    (request.target_id.as_deref() == Some(target.id.as_str())).then_some(target)
+}
+
+/// The mode of the binding a request names (protocol 13), as its receipt reports
+/// it.
+fn target_mode(request: &wire::Request, worker: &Worker) -> Option<wire::Mode> {
+    named_binding(request, worker).map(|target| target.sight.mode())
 }
 
 /// Turn what the action did into the frame that reports it.
@@ -662,6 +703,7 @@ fn reply(
     outcome: Result<Value, Failure>,
     done: gate::Dispatched,
     surfaces: Option<wire::Surfaces>,
+    target_mode: Option<wire::Mode>,
 ) -> Value {
     // The capture verbs answer in the computer-history `ack` family, byte for byte
     // as they did at protocol 6. Their client reads that shape and nothing else.
@@ -681,7 +723,7 @@ fn reply(
                 .get("observation_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let receipt = receipt(request, &done, after)
+            let receipt = receipt(request, &done, after, target_mode)
                 .map(|receipt| receipt.reported(done.state, surfaces));
             wire::response(gate.envelope(), &request.request_id, payload, receipt)
         }
@@ -693,8 +735,8 @@ fn reply(
             // `unknown` where the truth is performed-unverified. The gate recorded
             // no check either, so the receipt claims no evidence: input that went
             // out and evidence that did not are two facts, both reported.
-            let receipt =
-                receipt(request, &done, None).map(|receipt| receipt.reported(done.state, surfaces));
+            let receipt = receipt(request, &done, None, target_mode)
+                .map(|receipt| receipt.reported(done.state, surfaces));
             // Every refusal that reaches here was cancelled (a pause sets both
             // flags), so a refusal code only ever lands in `detail` and never
             // stands in for the action's own error. A detail that merely repeats
@@ -719,17 +761,20 @@ fn reply(
 /// action to the screen: whether input was posted, how long each phase took,
 /// which method carried it, what its check brought back, whether the action could
 /// verify its own effect, and whether the foreground moved. None of it is inferred
-/// from the action's name.
+/// from the action's name. `target_mode` is the mode of the binding the action
+/// named.
 fn receipt(
     request: &wire::Request,
     done: &gate::Dispatched,
     after: Option<String>,
+    target_mode: Option<wire::Mode>,
 ) -> Option<wire::Receipt> {
     if wire::carries_mutation_seq(&request.action) {
         Some(
             wire::Receipt::derive(done.posted, done.input_complete, done.check, done.timings)
                 .addressing(request.observation_id.clone(), after)
-                .noted(done.input_method, done.effect, done.foreground_changed),
+                .noted(done.input_method, done.effect, done.foreground_changed)
+                .target_mode(target_mode),
         )
     } else {
         None
@@ -746,7 +791,7 @@ fn handle(
     let req = &request.body;
 
     match request.action.as_str() {
-        "hello" => hello(&worker.launcher, &worker.pixels),
+        "hello" => hello(&worker.launcher, &worker.pixels, worker.ax.as_ref()),
         "probe" => probe(&worker.endpoint, &worker.pixels),
         "idle_ms" => idle_ms(worker),
         "wait_for_idle" => wait_for_idle(req, gate),
@@ -776,7 +821,7 @@ fn handle(
         "wait_for_change" => wait_for_change(request, gate, worker),
         "paste" => paste(request, gate, worker),
         "elements" => elements(request, gate, worker),
-        "windows" => windows(req, gate, worker),
+        "windows" => windows(request, gate, worker),
         "press" => press(request, gate, worker),
         "set_value" => set_value(request, gate, worker),
         "focus" | "select" | "toggle" | "expand" | "collapse" | "scroll_to" => {
@@ -794,7 +839,8 @@ fn handle(
 }
 
 /// What every request settles before its action runs: a build with no
-/// accessibility API refuses one that reads controls, the request's deadline
+/// accessibility API refuses one that reads controls, a request on a semantic
+/// binding is refused what that binding does not have, the request's deadline
 /// becomes the cutoff its waits are held to, and an action that waits on the tree
 /// reads its condition once before any input (§5.2).
 fn before_dispatch(
@@ -809,6 +855,14 @@ fn before_dispatch(
              work in the image instead"
                 .to_string(),
         ));
+    }
+    // The one refusal of what a semantic binding does not serve, made before
+    // anything is captured or sent and never served by starting a capture: a
+    // semantic binding stays one until the caller binds again.
+    let semantic =
+        named_binding(request, worker).filter(|target| target.sight.mode() == wire::Mode::Semantic);
+    if let (Some(target), Some(need)) = (semantic, picture_need(request)) {
+        return Err(target::visual_required(target, need));
     }
     if let Some(action) = pixel_need(request) {
         if !worker.pixels.serves(action) {
@@ -841,9 +895,12 @@ fn before_dispatch(
 /// The pixel action this request needs, if it captures the screen or posts input
 /// to it: a pixel verb itself, `type` at the focus (by reference it acts through
 /// the accessibility API), and a `screenshot` for any action that asks for an
-/// image check.
+/// image check. A listing for a semantic binding reads the window server alone.
 fn pixel_need(request: &wire::Request) -> Option<&'static str> {
     let action = request.action.as_str();
+    if action == "windows" && request.mode == Some(wire::Mode::Semantic) {
+        return None;
+    }
     if let Some(pixel) = PIXEL_ACTIONS.iter().find(|pixel| **pixel == action) {
         return Some(pixel);
     }
@@ -851,6 +908,45 @@ fn pixel_need(request: &wire::Request) -> Option<&'static str> {
         return Some("type");
     }
     (request.check == wire::Check::Image).then_some("screenshot")
+}
+
+/// What a semantic binding serves (protocol 13): its controls listed, a wait on
+/// them, and the verbs that act on one by reference through the accessibility
+/// API, `type` included only by reference. Nothing else is served.
+const SEMANTIC_ACTIONS: [&str; 10] = [
+    "elements",
+    "wait_for",
+    "press",
+    "set_value",
+    "focus",
+    "select",
+    "toggle",
+    "expand",
+    "collapse",
+    "scroll_to",
+];
+
+/// What a request needs that a semantic binding does not serve, by name: any
+/// action it is not classified to serve ([`SEMANTIC_ACTIONS`]), `type` at the
+/// focus, or on one it serves an image check or a `region` of an image. Each needs
+/// a picture of the window, a point in one, or the person's own pointer and keys
+/// (a click by reference still moves the pointer).
+fn picture_need(request: &wire::Request) -> Option<&str> {
+    let action = request.action.as_str();
+    if action == "type" && request.element_ref.is_none() {
+        return Some("type at the focus");
+    }
+    if action != "type" && !SEMANTIC_ACTIONS.contains(&action) {
+        return Some(action);
+    }
+    if request.check == wire::Check::Image {
+        return Some("an image check");
+    }
+    request
+        .body
+        .get("region")
+        .filter(|region| !region.is_null())
+        .map(|_region| "a region")
 }
 
 /// What a reply needs to reach the caller before its deadline: a wait gives this
@@ -876,14 +972,27 @@ fn reads_controls(request: &wire::Request) -> bool {
 /// Copied rather than borrowed, so the action that follows can go on to mint its
 /// own check image into the same table.
 fn observed(request: &wire::Request, worker: &Worker) -> Result<Observation, Failure> {
-    let id = request
-        .observation_id
-        .as_deref()
-        .ok_or_else(|| Failure::from("observation_required"))?;
-
-    let observation = worker.observations.resolve(id).map_err(refused)?.clone();
+    let observation = observation_named(request, worker)?
+        .ok_or_else(|| Failure::from("observation_required"))?
+        .clone();
 
     Ok(observation)
+}
+
+/// The observation a request names, when it names one, resolved for the
+/// `target_id` it names ([`Observations::resolve`]).
+fn observation_named<'a>(
+    request: &wire::Request,
+    worker: &'a Worker,
+) -> Result<Option<&'a Observation>, Failure> {
+    let Some(id) = request.observation_id.as_deref() else {
+        return Ok(None);
+    };
+    worker
+        .observations
+        .resolve(id, request.target_id.as_deref())
+        .map(Some)
+        .map_err(refused)
 }
 
 /// A point the model read off that image, mapped to the global logical point enigo
@@ -1214,7 +1323,11 @@ fn observe_ack(action: &str, ok: bool, error: Option<String>) -> Value {
 /// is the model-facing verb set (probe/hello are operational, excluded), and it
 /// lists only what THIS build can do (F1): the engine builds the model's verbs
 /// from it, and a verb whose every use is a refusal is a turn wasted on it.
-fn hello(launcher: &Arc<dyn indicator::Launcher>, pixels: &Pixels) -> Result<Value, Failure> {
+fn hello(
+    launcher: &Arc<dyn indicator::Launcher>,
+    pixels: &Pixels,
+    ax: &dyn ax::Ax,
+) -> Result<Value, Failure> {
     Ok(json!({
         "ok": true,
         "protocol_version": PROTOCOL_VERSION,
@@ -1237,6 +1350,7 @@ fn hello(launcher: &Arc<dyn indicator::Launcher>, pixels: &Pixels) -> Result<Val
             // it, and finding that out by selecting a window and being refused
             // would be finding it out too late.
             "targets": targets_supported(pixels),
+            "target_modes": target_modes(pixels, ax),
             "capture_methods": capture_methods(pixels),
             "indicator": indicator_presence(launcher),
         },
@@ -1375,6 +1489,36 @@ fn targets_supported(pixels: &Pixels) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn targets_supported(_pixels: &Pixels) -> bool {
     cfg!(target_os = "macos")
+}
+
+/// Why this session binds no window semantic (protocol 13), where it binds none:
+/// what the handshake's `target_modes` and every semantic selection and listing are
+/// decided by. Of the Linux sessions only X11 binds at all, and there the proof
+/// that a bound window is still the one bound — the watch on its destruction, its
+/// id given to another window, its process read again once watched — lives in the
+/// window's frame stream (PROTOCOL.md §1.2), and a binding with no stream could not
+/// tell its window from the next one with its id. macOS binds one through the
+/// window id its accessibility window names, which a macOS without the private
+/// function that reads it cannot.
+fn semantic_refusal(ax: &dyn ax::Ax) -> Option<Failure> {
+    if !cfg!(target_os = "macos") {
+        return Some(semantic_on_x11());
+    }
+    if !ax.reads_window_ids() {
+        return Some(semantic_without_window_ids());
+    }
+    None
+}
+
+/// The binding modes `select_target` takes on this session, and none where no
+/// window can be bound: exactly those a selection is not refused in
+/// ([`unbindable`]), so the handshake cannot offer one a selection refuses.
+fn target_modes(pixels: &Pixels, ax: &dyn ax::Ax) -> Vec<&'static str> {
+    [wire::Mode::Semantic, wire::Mode::Visual]
+        .into_iter()
+        .filter(|mode| unbindable(*mode, pixels, ax).is_none())
+        .map(wire::Mode::as_str)
+        .collect()
 }
 
 /// Which capture this build really has. `window` is a bound target's stream, and it
@@ -1966,11 +2110,9 @@ fn viewing_region(
         return Ok(Region::full(geom));
     };
 
-    let Some(id) = request.observation_id.as_deref() else {
+    let Some(observation) = observation_named(request, worker)? else {
         return Ok(rect);
     };
-
-    let observation = worker.observations.resolve(id).map_err(refused)?;
 
     Ok(geometry::rect_through(
         &observation.geometry,
@@ -2164,7 +2306,8 @@ mod overlay {
 
 // --- binding one window ------------------------------------------------------
 
-/// Bind one window and answer what was bound, with a first observation OF IT.
+/// Bind one window and answer what was bound: in the mode the caller names
+/// (protocol 13), and for a visual binding with a first observation OF IT.
 ///
 /// One target per helper. Selecting again REPLACES the old one, and dropping it is
 /// what stops its stream and its badge — so there is never a moment with two
@@ -2186,10 +2329,32 @@ fn select_target(
                     .to_string(),
             )
         })? as u32;
+    // Named every time, never assumed: what a binding may do in somebody's window
+    // is the caller's decision, made where it binds. `wire::parse` refuses, in its
+    // own words, a selection that names none, so none reaches here.
+    let mode = request
+        .mode
+        .ok_or_else(|| Failure::from("invalid_argument"))?;
 
-    // A session that can bind no window says so by name, before anything is read.
-    if !targets_supported(&worker.pixels) {
-        return Err(Failure::new(
+    // A session that cannot bind the window says so by name, before anything is
+    // read.
+    if let Some(refusal) = unbindable(mode, &worker.pixels, worker.ax.as_ref()) {
+        return Err(refusal);
+    }
+
+    match mode {
+        wire::Mode::Semantic => select_semantic(window_id, request, gate, emitter, worker),
+        wire::Mode::Visual => select_visual(window_id, request, gate, emitter, worker),
+    }
+}
+
+/// Why no window can be bound in `mode` on this session, where none can: no window
+/// at all first, as every selection is told, then why none is bound semantic
+/// ([`semantic_refusal`]). A semantic listing asks the same question, so it answers
+/// as a semantic selection does.
+fn unbindable(mode: wire::Mode, pixels: &Pixels, ax: &dyn ax::Ax) -> Option<Failure> {
+    if !targets_supported(pixels) {
+        return Some(Failure::new(
             "target_binding_unavailable",
             "no window can be bound on this session: compux binds a window only on X11, where \
              the window manager says which window is which; work by control (`elements` and the \
@@ -2197,27 +2362,117 @@ fn select_target(
                 .to_string(),
         ));
     }
+    match mode {
+        wire::Mode::Semantic => semantic_refusal(ax),
+        wire::Mode::Visual => None,
+    }
+}
 
+/// A semantic binding, and the listing it is chosen from, are no place on any
+/// screen, so a request for either that names a display is refused rather than
+/// read or dropped. A null `display` names none.
+fn names_no_display(req: &Value) -> Result<(), Failure> {
+    match req.get("display") {
+        None | Some(Value::Null) => Ok(()),
+        Some(_display) => Err(Failure::new(
+            "invalid_argument",
+            "mode semantic names no display: a semantic binding, and the listing it is chosen \
+             from, are no place on any screen, so no display is read for either"
+                .to_string(),
+        )),
+    }
+}
+
+/// A semantic binding: nothing captured, no display read, no observation minted.
+fn select_semantic(
+    window_id: u32,
+    request: &wire::Request,
+    gate: &Gate,
+    emitter: &capture::Emitter,
+    worker: &mut Worker,
+) -> Result<Value, Failure> {
+    names_no_display(&request.body)?;
+
+    let (generation, id) = next_binding(worker);
+    let target =
+        target::select_semantic(window_id, generation, id, gate, selecting(worker, emitter))?;
+
+    let mut payload = target::selected_payload(&target);
+    worker.target = Some(target);
+    note_target(&mut payload, worker, true)?;
+
+    Ok(payload)
+}
+
+/// What either mode's selection is made with: this worker's window server,
+/// accessibility, identity reader and badge, and the request's cutoff, so neither
+/// waits for an identity past the request's deadline.
+fn selecting<'a>(worker: &'a Worker, emitter: &'a capture::Emitter) -> target::Selecting<'a> {
+    target::Selecting {
+        windows: &worker.windows,
+        ax: &worker.ax,
+        identities: &worker.identities,
+        cutoff_ms: worker.cutoff_ms,
+        launcher: &worker.launcher,
+        emitter,
+    }
+}
+
+/// The refusal of a semantic binding, or a listing for one, on X11: the one
+/// session that binds a window, but only visual.
+fn semantic_on_x11() -> Failure {
+    Failure::new(
+        "semantic_binding_unavailable",
+        "no window is bound semantic on X11: what proves a bound window is still the one bound \
+         lives in its frame stream, and a semantic binding has none; select it with mode visual, \
+         or work by control at the application in front"
+            .to_string(),
+    )
+}
+
+/// The refusal of a semantic binding, or a listing for one, on a macOS that no
+/// longer has `_AXUIElementGetWindow`: a visual binding is still made.
+fn semantic_without_window_ids() -> Failure {
+    Failure::new(
+        "semantic_binding_unavailable",
+        "no window is bound semantic on this macOS: it no longer has the private function \
+         (_AXUIElementGetWindow) that names which window an accessibility window is, and a \
+         semantic binding is made through that alone; select it with mode visual, or work by \
+         control at the application in front"
+            .to_string(),
+    )
+}
+
+/// The old binding goes FIRST and completely: its stream, its badge and its watch
+/// stop with it, and only then is anything new started. Answers the new binding's
+/// generation and the id it is answered under.
+fn next_binding(worker: &mut Worker) -> (u64, String) {
+    worker.target = None;
+    worker.target_generation += 1;
+    let generation = worker.target_generation;
+    (generation, format!("t{generation}"))
+}
+
+/// A visual binding, with its first observation.
+fn select_visual(
+    window_id: u32,
+    request: &wire::Request,
+    gate: &Gate,
+    emitter: &capture::Emitter,
+    worker: &mut Worker,
+) -> Result<Value, Failure> {
     // The display the window is on, so a target observation records the same facts
     // every other observation does and a display that changes mode is still caught.
     let display = target_display(&request.body, worker)?;
 
-    // The old binding goes FIRST and completely: its stream, its badge and its
-    // watch stop with it, and only then is anything new started.
-    worker.target = None;
-    worker.target_generation += 1;
-    let generation = worker.target_generation;
-
-    let selected = target::select(
+    let (generation, id) = next_binding(worker);
+    let selected = target::select_visual(
         window_id,
         generation,
-        format!("t{generation}"),
+        id,
         gate,
-        target::Selecting {
-            windows: &worker.windows,
-            ax: &worker.ax,
-            launcher: &worker.launcher,
-            emitter,
+        selecting(worker, emitter),
+        target::Capturing {
             stream: new_window_stream(gate, &worker.pixels),
             display_id: display.id,
             facts: display.facts,
@@ -2349,7 +2604,7 @@ impl View {
 /// The badge check is here rather than in each action, because "no ready indicator,
 /// no target mutation" is a property of the REQUEST (does it name a window, does it
 /// dispatch input) and not of what any one verb does.
-fn bound(
+fn live_binding(
     request: &wire::Request,
     gate: &Gate,
     worker: &mut Worker,
@@ -2384,19 +2639,33 @@ fn bound(
 
 /// What this request looks at: the bound window it names, or the display.
 fn view(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<View, Failure> {
-    let bound = bound(request, gate, worker)?;
+    let live = live_binding(request, gate, worker)?;
 
-    match bound {
-        Some(live) => Ok(View {
+    match live {
+        Some(target::Live::Visual(seen)) => Ok(View {
             on: Some(Display {
-                facts: live.facts,
-                id: live.display_id,
+                facts: seen.facts,
+                id: seen.display_id,
             }),
             index: display_index(&request.body),
-            geometry: Some(live.geometry),
-            frames: live.frames.clone(),
-            bound: Some(live),
+            geometry: Some(seen.geometry),
+            frames: seen.frames.clone(),
+            bound: Some(target::Live::Visual(seen)),
         }),
+
+        // A semantic binding's view is the frame with no pixels: no display, no
+        // transform, and frames that refuse. Nothing reached through it captures,
+        // and nothing listed in it is placed.
+        Some(target::Live::Semantic) => {
+            let (display, geometry, _nothing) = no_frame();
+            Ok(View {
+                on: Some(display),
+                index: display_index(&request.body),
+                geometry: Some(geometry),
+                frames: Rc::new(target::Pictureless),
+                bound: Some(target::Live::Semantic),
+            })
+        }
 
         // Nothing is asked of the OS here. A `press` with no check builds this
         // view, dispatches, and never resolves a display at all.
@@ -2466,8 +2735,8 @@ fn marks_from(bound: bool, worker: &Worker) -> MarksFrom {
     })
 }
 
-/// Say which window a reply is about, and which of that application's other windows
-/// have appeared since it was bound.
+/// Say which window a reply is about, the mode it is bound in, and which of that
+/// application's other windows have appeared since it was bound.
 ///
 /// On every reply that looks at THAT target, because a sheet that opened is the one
 /// thing a caller cannot see in a picture of the window it was covering — and on no
@@ -2488,6 +2757,10 @@ fn note_target(payload: &mut Value, worker: &Worker, about_target: bool) -> Resu
     let children = target::children(target, &worker.windows)?;
 
     object.insert("target_id".to_string(), json!(target.id));
+    object.insert(
+        "target_mode".to_string(),
+        json!(target.sight.mode().as_str()),
+    );
     object.insert("children".to_string(), Value::Array(children));
     Ok(())
 }
@@ -2950,6 +3223,8 @@ fn capture_payload_encoded(
         // Hashed off the FRAME, not off `cropped`: the same pixels either way, and
         // the rectangle that rides with it is then the one in the frame's own space.
         view_hash: Some(view_hash(image, &crop)),
+        // Nothing is pictured under a semantic binding.
+        semantic_target_id: None,
     });
     name_observation(&mut payload, &observation);
 
@@ -3219,6 +3494,33 @@ fn desktop(worker: &mut Worker) -> Result<&mut dyn held::Platform, Failure> {
         .map_err(|why| Failure::new("pixels_unavailable", why))
 }
 
+/// The platform a text, a chord or a paste is posted through, to the focus, for a
+/// view that takes keys ([`takes_keys`]).
+#[cfg(target_os = "macos")]
+fn keyboard(view: &View, worker: &mut Worker) -> Result<held::Real, Failure> {
+    takes_keys(view)?;
+    desktop(worker)
+}
+
+#[cfg(target_os = "linux")]
+fn keyboard<'w>(
+    view: &View,
+    worker: &'w mut Worker,
+) -> Result<&'w mut dyn held::Platform, Failure> {
+    takes_keys(view)?;
+    desktop(worker)
+}
+
+/// Keys go to the person's focus, which a semantic binding never sends to:
+/// `before_dispatch` refused this request first, so a semantic view here is a
+/// path around that rule ([`target::unserved`]), never keys posted.
+fn takes_keys(view: &View) -> Result<(), Failure> {
+    match view.bound {
+        Some(target::Live::Semantic) => Err(target::unserved("keys")),
+        Some(target::Live::Visual(_)) | None => Ok(()),
+    }
+}
+
 /// Keys go only into a window that reads ACTIVE on the accessibility bus, and
 /// text only where the layout types every character and the keyboard is neutral.
 /// Each refusal is made before anything is sent. A window is never activated to
@@ -3348,7 +3650,7 @@ fn acting_view(
 
     match (&view.bound, request.element_ref.is_some()) {
         (_, true) => Ok(view),
-        (Some(live), false) => target::unmoved(observation, live).map(|()| view),
+        (Some(live), false) => target::unmoved(observation, live.seen()?).map(|()| view),
         (None, false) => same_display(observation, &request.body, worker).map(|_display| view),
     }
 }
@@ -3359,7 +3661,7 @@ fn acting_view(
 fn reachable(view: &View, worker: &Worker, lx: i32, ly: i32) -> Result<(), Failure> {
     match view.bound.as_ref() {
         None => Ok(()),
-        Some(live) => target::unobstructed(live, &worker.windows, lx, ly),
+        Some(live) => target::unobstructed(live.seen()?, &worker.windows, lx, ly),
     }
 }
 
@@ -3580,7 +3882,7 @@ fn type_text(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Resul
     // check then shows the window the caller is working in rather than the screen.
     let view = view(request, gate, worker)?;
     ready_for_keys(worker, Some(text))?;
-    let mut platform = Gated::new(gate, desktop(worker)?);
+    let mut platform = Gated::new(gate, keyboard(&view, worker)?);
     platform.text(text)?;
     gate.input_complete();
     // Typing executes at the focus, not at a coordinate: it names no image and
@@ -3604,7 +3906,7 @@ fn key_chord(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Resul
     let view = view(request, gate, worker)?;
     ready_for_keys(worker, None)?;
     // A local for the same reason as `click`: enigo's pacing runs on its drop.
-    let mut platform = Gated::new(gate, desktop(worker)?);
+    let mut platform = Gated::new(gate, keyboard(&view, worker)?);
     key_chord_seq(&mut platform, &mods, main)?;
     gate.input_complete();
 
@@ -3670,7 +3972,7 @@ fn wait_for_change_on(
     let req = &request.body;
     // The image the caller named, resolved before anything is captured: an id the
     // table no longer holds is refused here rather than after a wait.
-    let named = named_observation(request, worker)?;
+    let named = observation_named(request, worker)?.cloned();
     // The rectangle is resolved once, before the first baseline, so every poll and
     // the frame that ends the wait all watch the same patch of screen.
     let geom = measured_geometry(display, gate, worker)?;
@@ -3753,20 +4055,6 @@ fn stored_baseline(named: Option<&Observation>, region: &Region) -> Option<ViewH
         observation.view_hash
     } else {
         None
-    }
-}
-
-/// The observation a request names, when it names one. Separate from `observed`,
-/// which is the ADDRESSED form and refuses a request that names none.
-fn named_observation(
-    request: &wire::Request,
-    worker: &Worker,
-) -> Result<Option<Observation>, Failure> {
-    match request.observation_id.as_deref() {
-        None => Ok(None),
-        Some(id) => Ok(Some(
-            worker.observations.resolve(id).map_err(refused)?.clone(),
-        )),
     }
 }
 
@@ -3962,7 +4250,7 @@ fn paste(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<Va
     ready_for_keys(worker, None)?;
     // A local for the same reason as `click`: enigo's pacing runs on its drop, and
     // the clipboard handle lived this long too.
-    let mut platform = Gated::new(gate, desktop(worker)?);
+    let mut platform = Gated::new(gate, keyboard(&view, worker)?);
     paste_seq(&mut platform, text)?;
     gate.input_complete();
 
@@ -4353,16 +4641,17 @@ fn post(
     // The fence is armed the instant the input is complete and disarmed when the
     // action ends, so every sample a check takes is held to it and nothing later is.
     // A view with no window has no fence: a display capture is taken now, by
-    // definition after the input, and has no sequence to be beyond.
-    let _fenced = view
-        .as_ref()
-        .and_then(|view| view.bound.as_ref())
-        .map(|live| {
+    // definition after the input, and has no sequence to be beyond. A semantic
+    // binding has no frames to hold to one.
+    let _fenced = match view.as_ref().and_then(|view| view.bound.as_ref()) {
+        Some(target::Live::Visual(seen)) => {
             // On the MACH base, because that is the base the frame's display
             // time arrives on and nothing converts between the two.
-            live.frames.arm(gate.clock().now_mach(), live.seq);
-            Fenced(live.frames.clone())
-        });
+            seen.frames.arm(gate.clock().now_mach(), seen.seq);
+            Some(Fenced(seen.frames.clone()))
+        }
+        Some(target::Live::Semantic) | None => None,
+    };
 
     match request.check {
         wire::Check::None => {
@@ -4717,7 +5006,7 @@ fn held_before(
     gate: &Gate,
     worker: &Worker,
 ) -> Result<bool, Failure> {
-    let (scene, named) = scene_for(request, worker)?;
+    let (scene, named) = proved_scene(request, worker)?;
     let clock = gate.clock();
     let at = semantic::Looking {
         ax: &worker.ax,
@@ -4757,27 +5046,30 @@ fn bound_scene(target: &target::Target, worker: &Worker) -> Result<semantic::Bou
     })
 }
 
+/// The scene a condition is read in before anything is done, with the binding the
+/// request names proved first, as every request on one is: a window closed,
+/// minimized or bound again since is refused by name and never read. A wait after
+/// input reads [`scene_for`] alone, since the input may have closed the window.
+fn proved_scene(
+    request: &wire::Request,
+    worker: &Worker,
+) -> Result<(semantic::Scene, Option<Rc<ax::Elements>>), Failure> {
+    if let Some(id) = request.target_id.as_deref() {
+        let _live = target::live(worker.target.as_ref(), id, &worker.windows, &worker.ax)?;
+    }
+    scene_for(request, worker)
+}
+
 /// The application a condition reads, and the listing its references name: the
-/// bound window's when the request names one, else the listing's it names, else
-/// the one in front.
+/// bound window's when the request names this helper's binding, else the
+/// listing's it names, else the one in front.
 fn scene_for(
     request: &wire::Request,
     worker: &Worker,
 ) -> Result<(semantic::Scene, Option<Rc<ax::Elements>>), Failure> {
-    let named = match request.observation_id.as_deref() {
-        Some(id) => worker
-            .observations
-            .resolve(id)
-            .map_err(refused)?
-            .elements
-            .clone(),
-        None => None,
-    };
-    if request.target_id.is_some() {
-        let target = worker
-            .target
-            .as_ref()
-            .ok_or_else(|| Failure::from("target_unavailable"))?;
+    let named = observation_named(request, worker)?.and_then(|named| named.elements.clone());
+    if let Some(id) = request.target_id.as_deref() {
+        let target = target::named_target(worker.target.as_ref(), id)?;
         let scene = semantic::Scene {
             pid: target.pid,
             window: Some(bound_scene(target, worker)?),
@@ -4799,7 +5091,8 @@ fn scene_for(
 
 /// Wait on the tree (protocol 12). Read-only: it sends nothing however long it
 /// looks. Not met by the deadline is an answer, not a failure; met on a condition
-/// that names what matched lists it, with references, in a new observation.
+/// that names what matched lists it ([`list_found`]). A binding it names is proved
+/// before the wait, and either answer notes it.
 fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<Value, Failure> {
     let until = request.until.as_ref().ok_or_else(|| {
         Failure::new(
@@ -4807,7 +5100,7 @@ fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
             "wait_for needs until: the condition to wait for".to_string(),
         )
     })?;
-    let (scene, named) = scene_for(request, worker)?;
+    let (scene, named) = proved_scene(request, worker)?;
     let (waited, cut) = waited_on(gate, worker, &scene, named.as_deref(), until)?;
 
     let mut payload = json!({
@@ -4822,11 +5115,27 @@ fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
     if let (Some(object), Some(truncated)) = (payload.as_object_mut(), waited.truncated) {
         object.insert("truncated".to_string(), json!(truncated));
     }
-    let Some(found) = waited.found else {
-        return Ok(payload);
-    };
+    if let Some(found) = waited.found {
+        list_found(request, found, &scene, &mut payload, gate, worker)?;
+    }
+    note_target(&mut payload, worker, request.target_id.is_some())?;
+    Ok(payload)
+}
 
-    let (display, geom, region) = listing_frame(request, gate, worker)?;
+/// What a met wait found, with references, in a new observation, drawn in the
+/// window as it is once found: a window that moved while it was read has its rows
+/// where the next click aims.
+fn list_found(
+    request: &wire::Request,
+    found: tree::Walk,
+    scene: &semantic::Scene,
+    payload: &mut Value,
+    gate: &Gate,
+    worker: &mut Worker,
+) -> Result<(), Failure> {
+    let view = view(request, gate, worker)?;
+    let under = semantic_target_id(request, &view);
+    let (display, geom, region) = listing_frame(request, &view, gate, worker)?;
     let owner = worker
         .ax
         .process_started_at(scene.pid)
@@ -4837,7 +5146,7 @@ fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
     };
     let (placed, _hidden) = in_view(found.nodes, view.geom, view.region);
     let (items, entries) = listed_nodes(placed, owner.is_some(), 0, None, &view);
-    merge_into(&mut payload, json!({ "elements": items }));
+    merge_into(payload, json!({ "elements": items }));
     let bound = scene.window.as_ref().map(|window| window.id);
     let observation = mint_semantic(
         worker,
@@ -4845,9 +5154,10 @@ fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
         geom,
         region,
         retained(owner, bound, entries),
+        under,
     );
-    name_observation(&mut payload, &observation);
-    Ok(payload)
+    name_observation(payload, &observation);
+    Ok(())
 }
 
 /// A control that is still there, as `element_after` publishes it: its facts, and
@@ -4972,39 +5282,48 @@ fn surfaces_after(
     })
 }
 
-/// Where a listing that answers a request is drawn: the named listing's own view
-/// when the request names one and no region, so the new click points are in the
-/// same pixels; otherwise the view an `elements` request reads.
+/// Where a listing that answers a request is drawn: nowhere under a semantic
+/// binding, whatever the request names, since it hands out no point; else the
+/// named listing's own view when the request names one and no region, so the new
+/// click points are in the same pixels; otherwise the request's own view.
 fn listing_frame(
     request: &wire::Request,
+    view: &View,
     gate: &Gate,
     worker: &mut Worker,
 ) -> Result<(Display, Geometry, Region), Failure> {
-    if let (Some(id), None) = (
-        request.observation_id.as_deref(),
+    if matches!(view.bound, Some(target::Live::Semantic)) {
+        return drawn_in(view, request, gate, worker);
+    }
+    if let (Some(named), None) = (
+        observation_named(request, worker)?,
         request.body.get("region"),
     ) {
-        let named = worker.observations.resolve(id).map_err(refused)?;
         let display = Display {
             facts: named.facts,
             id: named.display_id,
         };
         return Ok((display, named.geometry, named.region));
     }
-    let view = view(request, gate, worker)?;
-    drawn_in(&view, request, gate, worker)
+    drawn_in(view, request, gate, worker)
 }
 
 /// The frame a listing's click points are drawn in: the view's display, or no
 /// frame at all on a session that places nothing, where a listing needs no
-/// display and no capture. A bound window always has its frame.
+/// display and no capture. A visual binding always has its frame, and a semantic
+/// one never has any.
 fn drawn_in(
     view: &View,
     request: &wire::Request,
     gate: &Gate,
     worker: &mut Worker,
 ) -> Result<(Display, Geometry, Region), Failure> {
-    if view.bound.is_some() || worker.ax.places() {
+    let placed = match view.bound {
+        Some(target::Live::Visual(_)) => true,
+        Some(target::Live::Semantic) => false,
+        None => worker.ax.places(),
+    };
+    if placed {
         let geom = view.geometry(gate, worker)?;
         let display = view.display(worker)?;
         let region = viewing_region(request, &geom, worker)?;
@@ -5054,13 +5373,15 @@ fn no_frame() -> (Display, Geometry, Region) {
 }
 
 /// A listing's observation: no picture, so nothing for a later check to compare
-/// its view against — `changed` is absent on such a check, never false.
+/// its view against — `changed` is absent on such a check, never false. Made
+/// under a semantic binding, it names that binding ([`semantic_target_id`]).
 fn mint_semantic(
     worker: &mut Worker,
     display: &Display,
     geometry: Geometry,
     region: Region,
     elements: Option<Rc<ax::Elements>>,
+    semantic_target_id: Option<String>,
 ) -> Observation {
     // A frame with no pixels sends none, so no point can be read off it.
     let (sent_w, sent_h) = if geometry.phys_w == 0 {
@@ -5077,7 +5398,17 @@ fn mint_semantic(
         sent: (sent_w, sent_h),
         elements,
         view_hash: None,
+        semantic_target_id,
     })
+}
+
+/// The semantic binding a listing for this request is made under, by its
+/// `target_id`: the one the request names, when its view is that binding.
+fn semantic_target_id(request: &wire::Request, view: &View) -> Option<String> {
+    match view.bound {
+        Some(target::Live::Semantic) => request.target_id.clone(),
+        Some(target::Live::Visual(_)) | None => None,
+    }
 }
 
 /// Drill into a control of a listing (protocol 12): its subtree, listed as `shape`
@@ -5093,6 +5424,9 @@ fn drill(
     gate: &Gate,
     worker: &mut Worker,
 ) -> Result<Value, Failure> {
+    let view = view(request, gate, worker)?;
+    let under = semantic_target_id(request, &view);
+    let about_target = view.bound.is_some();
     let observation = observed(request, worker)?;
     let named = observation.elements.clone().ok_or_else(no_longer_there)?;
     let entry = named.get(root).ok_or_else(|| {
@@ -5107,7 +5441,7 @@ fn drill(
     answering(&worker.ax, &observation, entry)?;
     listed_here(request, &named, root, worker)?;
 
-    let (display, geom, region) = listing_frame(request, gate, worker)?;
+    let (display, geom, region) = listing_frame(request, &view, gate, worker)?;
     let clock = gate.clock();
     let before = worker.ax.messages();
     let deadline = gate.now_ms().saturating_add(tree::WALK_BUDGET_MS);
@@ -5130,8 +5464,14 @@ fn drill(
         .cloned()
         .collect();
     held.extend(entries.into_iter().map(Rc::new));
-    let elements = ax::Elements::shared(named.pid, named.started_at, named.bound, held);
-    let minted = mint_semantic(worker, &display, geom, region, Some(Rc::new(elements)));
+    let elements = Some(Rc::new(ax::Elements::shared(
+        named.pid,
+        named.started_at,
+        named.bound,
+        held,
+    )));
+    note_target(&mut payload, worker, about_target)?;
+    let minted = mint_semantic(worker, &display, geom, region, elements, under);
     name_observation(&mut payload, &minted);
     Ok(payload)
 }
@@ -5161,13 +5501,19 @@ const MAX_WINDOWS: usize = 40;
 ///
 /// READ-ONLY: pure metadata and no input — but it hands out coordinates, so it
 /// mints an observation, and on a display nothing has captured yet that costs one
-/// frame to measure the transform those coordinates are in.
-fn windows(req: &Value, gate: &Gate, worker: &mut Worker) -> Result<Value, Failure> {
+/// frame to measure the transform those coordinates are in. A listing for a
+/// semantic binding hands out none, and so measures nothing.
+fn windows(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<Value, Failure> {
+    if request.mode == Some(wire::Mode::Semantic) {
+        return semantic_windows(&request.body, gate, worker);
+    }
+    let req = &request.body;
     let display = target_display(req, worker)?;
     let geom = measured_geometry(&display, gate, worker)?;
     let full = Region::full(&geom);
     let mut listed = window_entries(&geom, &full, listed_windows(worker)?)?;
     listed.truncate(MAX_WINDOWS);
+    let listed = with_identities(listed, gate, worker)?;
 
     let mut payload = json!({ "ok": true, "windows": listed });
     let observation = worker.observations.mint(observation::Minting {
@@ -5183,16 +5529,56 @@ fn windows(req: &Value, gate: &Gate, worker: &mut Worker) -> Result<Value, Failu
         // A window is not a control: it has no accessibility reference to hand
         // out, and `elements` is what answers with those.
         elements: None,
+        semantic_target_id: None,
     });
     name_observation(&mut payload, &observation);
 
     Ok(payload)
 }
 
+/// The windows a semantic binding is made from (protocol 13): the window server's
+/// own listing, the one `select_target` binds from and proves a binding against,
+/// of the on-screen windows a person works in, front to back. No row has a
+/// `region` and the reply has no observation: nothing in it is a place on the
+/// screen, so no display is read and nothing is captured to measure one.
+fn semantic_windows(req: &Value, gate: &Gate, worker: &Worker) -> Result<Value, Failure> {
+    if let Some(refusal) = unbindable(wire::Mode::Semantic, &worker.pixels, worker.ax.as_ref()) {
+        return Err(refusal);
+    }
+    names_no_display(req)?;
+
+    // Refused in the visual listing's words (`listed_windows`): the request names
+    // no binding, so this is no binding that went away.
+    let listed = worker
+        .windows
+        .list()
+        .map_err(|reason| Failure::from(format!("enumerate windows: {reason}")))?;
+    let front = window_server::front_window(&listed).map(|window| window.id);
+    let rows = listed
+        .iter()
+        .filter(|window| window.on_screen && window.layer == 0)
+        .take(MAX_WINDOWS)
+        .map(|window| Row {
+            pid: (window.pid > 0).then_some(window.pid),
+            entry: json!({
+                "id": window.id,
+                "app": window.app,
+                "title": window.title,
+                "focused": front == Some(window.id),
+            }),
+        })
+        .collect();
+
+    let listed = with_identities(rows, gate, worker)?;
+    Ok(json!({ "ok": true, "windows": listed }))
+}
+
 /// One window as the platform lists it, front-most first: its LOGICAL bounds
 /// (`kCGWindowBounds` on macOS, root pixels on X11 — the unit `Geometry` uses).
 struct Listed {
     id: u32,
+    /// The process that owns it, where the platform names one.
+    pid: Option<i32>,
     app: String,
     title: String,
     focused: bool,
@@ -5210,6 +5596,7 @@ fn listed_windows(_worker: &Worker) -> Result<Vec<Listed>, String> {
         .filter_map(|window| {
             Some(Listed {
                 id: window.id().unwrap_or_default(),
+                pid: window.pid().ok().map(|pid| pid as i32),
                 app: window.app_name().unwrap_or_default(),
                 title: window.title().unwrap_or_default(),
                 focused: window.is_focused().unwrap_or(false),
@@ -5234,6 +5621,7 @@ fn listed_windows(worker: &Worker) -> Result<Vec<Listed>, String> {
         .into_iter()
         .map(|window| Listed {
             id: window.id,
+            pid: window.pid,
             app: window.app,
             title: window.title,
             focused: window.focused,
@@ -5248,11 +5636,43 @@ fn listed_windows(worker: &Worker) -> Result<Vec<Listed>, String> {
         .collect())
 }
 
+/// One `windows` row, and the process whose identity it reports.
+struct Row {
+    pid: Option<i32>,
+    entry: Value,
+}
+
+/// The rows as the wire lists them, each with the identity of the process that
+/// owns its window (PROTOCOL.md §10): each process read once, and `null` for a
+/// window that names no process or whose process proved nothing. Read through
+/// this worker's reader, and the wait ends with the request's deadline, its
+/// cutoff; a Stop ends the listing.
+fn with_identities(rows: Vec<Row>, gate: &Gate, worker: &Worker) -> Result<Vec<Value>, Failure> {
+    let proved = worker
+        .identities
+        .each(
+            rows.iter().filter_map(|row| row.pid),
+            gate,
+            worker.cutoff_ms,
+        )
+        .map_err(barred)?;
+    Ok(rows
+        .into_iter()
+        .map(|Row { pid, mut entry }| {
+            let identity = pid
+                .and_then(|pid| proved.get(&pid))
+                .and_then(Option::as_ref);
+            entry["identity"] = app_identity::wire(identity);
+            entry
+        })
+        .collect())
+}
+
 fn window_entries(
     geom: &Geometry,
     full: &Region,
     windows: Vec<Listed>,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Row>, String> {
     // Shell-layer windows (the Dock, the menu bar, floating overlays) are not
     // windows a caller can work IN — listing them invites zooming into a
     // phantom region (observed live: "Dock — region {0,0,1931,543}").
@@ -5270,18 +5690,21 @@ fn window_entries(
         }
         let (x, y, w, h) = window.bounds;
         if let Some(region) = logical_bounds_to_region(geom, full, x, y, w, h) {
-            entries.push(json!({
-                "id": window.id,
-                "app": window.app,
-                "title": window.title,
-                "focused": window.focused,
-                "region": {
-                    "x": region.x.round() as i64,
-                    "y": region.y.round() as i64,
-                    "w": region.w.round() as i64,
-                    "h": region.h.round() as i64
-                }
-            }));
+            entries.push(Row {
+                pid: window.pid,
+                entry: json!({
+                    "id": window.id,
+                    "app": window.app,
+                    "title": window.title,
+                    "focused": window.focused,
+                    "region": {
+                        "x": region.x.round() as i64,
+                        "y": region.y.round() as i64,
+                        "w": region.w.round() as i64,
+                        "h": region.h.round() as i64
+                    }
+                }),
+            });
         }
     }
     Ok(entries)
@@ -5366,7 +5789,8 @@ fn elements(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
         let (mut payload, listed) =
             scoped_listing(&worker.ax, &scene, owner, &listing, &viewport, gate)?;
         note_target(&mut payload, worker, view.bound.is_some())?;
-        let observation = mint_semantic(worker, display, geom, region, listed);
+        let under = semantic_target_id(request, &view);
+        let observation = mint_semantic(worker, display, geom, region, listed, under);
         name_observation(&mut payload, &observation);
         return Ok(payload);
     }
@@ -5390,7 +5814,8 @@ fn elements(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
         Some(root) => elements_rooted(&worker.ax, root, &geom, &region, gate, worker)?,
     };
     note_target(&mut payload, worker, view.bound.is_some())?;
-    let observation = mint_semantic(worker, display, geom, region, listed);
+    let under = semantic_target_id(request, &view);
+    let observation = mint_semantic(worker, display, geom, region, listed, under);
     name_observation(&mut payload, &observation);
 
     Ok(payload)
@@ -5472,7 +5897,10 @@ fn elements_rooted(
         nodes: placed,
         owner: Some((target.pid, target.started_at)),
         truncated: found.truncated,
-        note: Some(format!("read {} — {}", target.app, target.title)),
+        note: Some(format!(
+            "read {}",
+            target::window_name(&target.app, &target.title)
+        )),
         messages,
     };
 
@@ -6119,6 +6547,12 @@ mod tests {
         indicator::Scripted::new()
     }
 
+    /// An accessibility platform with no application, which reads window ids as a
+    /// macOS that has the function does: what a handshake test asks about.
+    fn test_ax() -> Rc<dyn ax::Ax> {
+        ax::Recorder::new(1, Vec::new())
+    }
+
     /// A gate with nothing in flight, for a test that drives one function directly.
     fn idle_gate() -> Gate {
         Gate::new("boot-test".to_string(), Arc::new(SystemClock::new()))
@@ -6213,6 +6647,7 @@ mod tests {
             ax,
             frames,
             windows: window_server::Recorder::new(Vec::new()),
+            identities: app_identity::Reader::new(app_identity::Scripted::new(Vec::new())),
             launcher: indicator::Scripted::new(),
             displays: ScriptedDisplays::one(),
             target: None,
@@ -6262,6 +6697,9 @@ mod tests {
             element_ref: body["element_ref"].as_str().map(str::to_string),
             target_id: body["target_id"].as_str().map(str::to_string),
             until: None,
+            mode: body
+                .get("mode")
+                .map(|mode| wire::Mode::read(mode).expect("a test names a mode the wire reads")),
             check: match body["check"].as_str() {
                 Some("image") => wire::Check::Image,
                 Some("semantic") => wire::Check::Semantic,
@@ -6565,18 +7003,21 @@ mod tests {
             started_at: 1,
             app: "App200".to_string(),
             title: "Window 20".to_string(),
+            identity: None,
             ax_binding: target::AxBinding::Unavailable,
             ax_window: None,
             siblings: vec![20],
-            display_id: 7,
-            facts: MonitorFacts {
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_factor: 2.0,
-            },
-            frames: Rc::new(target::TargetFrames::new(stream, gate.clock())),
+            sight: target::Sight::Visual(target::Picture {
+                display_id: 7,
+                facts: MonitorFacts {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    scale_factor: 2.0,
+                },
+                frames: Rc::new(target::TargetFrames::new(stream, gate.clock())),
+            }),
             indicator: None,
             restarts: 0,
         });
@@ -6659,6 +7100,76 @@ mod tests {
         );
     }
 
+    // Protocol 13: every row says which application owns its window, as that
+    // process's signature proves it, never as its name says. A process is read
+    // once however many of its windows are listed; one whose signature proves
+    // nothing, and a window that names no process, are null.
+    #[test]
+    fn every_window_row_carries_the_identity_of_the_process_that_owns_it() {
+        let signatures =
+            app_identity::Scripted::new(vec![(100, app_identity::signed("com.example.notes"))]);
+        let gate = idle_gate();
+        let mut worker = idle_worker(&gate);
+        worker.identities =
+            app_identity::Reader::within(signatures.clone(), Duration::from_secs(10));
+        let row = |pid: Option<i32>, id: u32| Row {
+            pid,
+            entry: json!({ "id": id }),
+        };
+
+        let rows = with_identities(
+            vec![
+                row(Some(100), 1),
+                row(Some(200), 2),
+                row(Some(100), 3),
+                row(None, 4),
+            ],
+            &gate,
+            &worker,
+        )
+        .expect("nothing stopped the listing");
+
+        let notes =
+            json!({ "bundle_id": "com.example.notes", "team_id": "A1B2C3D4E5", "apple": false });
+        assert_eq!(
+            rows,
+            vec![
+                json!({ "id": 1, "identity": notes }),
+                json!({ "id": 2, "identity": null }),
+                json!({ "id": 3, "identity": notes }),
+                json!({ "id": 4, "identity": null }),
+            ]
+        );
+        let mut asked = signatures.asked();
+        asked.sort_unstable();
+        assert_eq!(asked, vec![100, 200]);
+    }
+
+    // A Stop while a listing waits for its identities ends the listing, as it ends
+    // any other wait: the listing is refused, never answered late.
+    #[test]
+    fn a_stop_ends_a_listing_that_waits_for_identities() {
+        let signatures = app_identity::Scripted::stuck_on(Vec::new(), vec![100]);
+        let gate = idle_gate();
+        let mut worker = idle_worker(&gate);
+        worker.identities =
+            app_identity::Reader::within(signatures.clone(), Duration::from_secs(10));
+        gate.control(wire::ControlAction::Pause, None);
+
+        let refused = with_identities(
+            vec![Row {
+                pid: Some(100),
+                entry: json!({ "id": 1 }),
+            }],
+            &gate,
+            &worker,
+        )
+        .expect_err("a Stop ends it");
+
+        assert_eq!(refused.code, "cancelled");
+        signatures.release();
+    }
+
     // --- M28 B1/B2/B3: overlay placement ------------------------------------
 
     fn blank(w: u32, h: u32) -> image::RgbaImage {
@@ -6725,7 +7236,7 @@ mod tests {
 
     #[test]
     fn hello_reports_the_protocol_version_and_verbs() {
-        let v = hello(&test_launcher(), &test_pixels()).unwrap();
+        let v = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap();
         assert_eq!(v["ok"], json!(true));
         assert_eq!(v["protocol_version"], json!(PROTOCOL_VERSION));
         assert!(v["compux_version"].is_string());
@@ -6741,6 +7252,19 @@ mod tests {
             v["capabilities"]["observations"],
             json!({ "max": observation::MAX_OBSERVATIONS, "ttl_ms": observation::TTL_MS })
         );
+    }
+
+    // The handshake refuses a pairing whose two numbers differ, so the helper and the
+    // library of one release state the same one.
+    #[test]
+    fn the_protocol_version_is_the_librarys() {
+        let source = include_str!("../../../lib/compux/protocol.ex");
+        let stated = source
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("@protocol_version "))
+            .expect("@protocol_version in protocol.ex");
+
+        assert_eq!(stated.parse::<u32>(), Ok(PROTOCOL_VERSION));
     }
 
     fn advertised(hello: &Value) -> Vec<&str> {
@@ -6759,7 +7283,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn on_linux_the_handshake_offers_the_controls_and_their_verbs_and_no_inspect() {
-        let v = hello(&test_launcher(), &test_pixels()).unwrap();
+        let v = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap();
 
         assert_eq!(
             advertised(&v),
@@ -6930,7 +7454,7 @@ mod tests {
             ..Endpoint::default()
         };
 
-        let v = hello(&test_launcher(), &refused()).unwrap();
+        let v = hello(&test_launcher(), &refused(), &*test_ax()).unwrap();
         let probed = probe_with(&adopted, &refused(), PlatformFacts::default).unwrap();
 
         let actions = advertised(&v);
@@ -7060,7 +7584,7 @@ mod tests {
         );
         let pixels = Pixels::on_portal(portal);
 
-        let v = hello(&test_launcher(), &pixels).unwrap();
+        let v = hello(&test_launcher(), &pixels, &*test_ax()).unwrap();
 
         let actions = advertised(&v);
         for served in [
@@ -7098,7 +7622,7 @@ mod tests {
             ..linux::display::Env::default()
         };
         let x11 = Pixels::X11(Box::new(linux::x11::Desktop::new(env.clone())), env);
-        let v = hello(&test_launcher(), &x11).unwrap();
+        let v = hello(&test_launcher(), &x11, &*test_ax()).unwrap();
         let actions = advertised(&v);
         assert!(actions.contains(&"select_target"), "{v}");
         assert!(actions.contains(&"release_target"), "{v}");
@@ -7108,17 +7632,19 @@ mod tests {
             json!(["display", "window"]),
             "{v}"
         );
+        assert_eq!(v["capabilities"]["target_modes"], json!(["visual"]), "{v}");
 
         let portal = Pixels::on_portal(linux::portal::Portal::with(
             Box::new(|| panic!("hello asked the portal")),
             None,
             linux::portal::Budgets::PORTAL,
         ));
-        let v = hello(&test_launcher(), &portal).unwrap();
+        let v = hello(&test_launcher(), &portal, &*test_ax()).unwrap();
         let actions = advertised(&v);
         assert!(!actions.contains(&"select_target"), "{v}");
         assert!(!actions.contains(&"release_target"), "{v}");
         assert_eq!(v["capabilities"]["targets"], json!(false), "{v}");
+        assert_eq!(v["capabilities"]["target_modes"], json!([]), "{v}");
     }
 
     // Every reading of a Wayland session, with XWayland beside it or not, takes a
@@ -7168,7 +7694,7 @@ mod tests {
                     )),
                     Decision::Refused(why) => Pixels::Refused(why),
                 };
-                let v = hello(&test_launcher(), &pixels).unwrap();
+                let v = hello(&test_launcher(), &pixels, &*test_ax()).unwrap();
                 let actions = advertised(&v);
                 assert!(!actions.contains(&"select_target"), "{reading:?}: {v}");
                 assert!(!actions.contains(&"release_target"), "{reading:?}: {v}");
@@ -7188,7 +7714,9 @@ mod tests {
         let mut worker = idle_worker(&gate);
         let windows = window_server::Recorder::new(Vec::new());
         worker.windows = windows.clone();
-        let request = request_for(&json!({"action": "select_target", "window_id": 20}));
+        let request = request_for(&json!({
+            "action": "select_target", "window_id": 20, "mode": "visual"
+        }));
 
         let refused = handle(&request, &gate, &capture::Emitter::new(), &mut worker)
             .expect_err("no window can be bound here");
@@ -7249,7 +7777,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn on_macos_the_handshake_offers_every_verb_and_both_input_methods() {
-        let v = hello(&test_launcher(), &test_pixels()).unwrap();
+        let v = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap();
 
         assert_eq!(
             advertised(&v),
@@ -7319,6 +7847,7 @@ mod tests {
             sent,
             elements: None,
             view_hash: None,
+            semantic_target_id: None,
         });
 
         (worker, observation)
@@ -7394,7 +7923,7 @@ mod tests {
     // model verbs — same posture as `probe`. Lock that so they aren't offered to a model.
     #[test]
     fn idle_verbs_are_not_advertised_model_actions() {
-        let actions = hello(&test_launcher(), &test_pixels()).unwrap()["actions"]
+        let actions = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap()["actions"]
             .as_array()
             .unwrap()
             .clone();
@@ -7406,7 +7935,7 @@ mod tests {
     // no model tool call must reach observe_start/observe_stop (MILESTONE_32 §8.4a).
     #[test]
     fn observe_verbs_are_not_advertised_model_actions() {
-        let actions = hello(&test_launcher(), &test_pixels()).unwrap()["actions"]
+        let actions = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap()["actions"]
             .as_array()
             .unwrap()
             .clone();
@@ -7774,6 +8303,7 @@ mod tests {
             check: wire::Check::None,
             target_id: None,
             until: None,
+            mode: None,
         }
     }
 
@@ -7960,6 +8490,7 @@ mod tests {
             Err(Failure::from("capture_stalled")),
             done,
             None,
+            None,
         );
 
         assert_eq!(frame["ok"], json!(false));
@@ -8004,6 +8535,7 @@ mod tests {
             Err(Failure::new("capture_geometry_mismatch", detail)),
             done,
             None,
+            None,
         );
 
         assert_eq!(frame["ok"], json!(false));
@@ -8039,6 +8571,7 @@ mod tests {
             &gate,
             Err(Failure::from("click: refused")),
             done,
+            None,
             None,
         );
 
@@ -8152,6 +8685,7 @@ mod tests {
                 None,
                 entries,
             ))),
+            semantic_target_id: None,
         });
 
         (worker, observation)
@@ -8465,6 +8999,7 @@ mod tests {
             sent: (observation.sent_w, observation.sent_h),
             elements: None,
             view_hash: None,
+            semantic_target_id: None,
         });
         assert_ne!(image.id, observation.id);
 
@@ -9168,7 +9703,7 @@ mod tests {
             );
         }
         let id = listed["observation_id"].as_str().expect("an observation");
-        let observation = worker.observations.resolve(id).expect("held").clone();
+        let observation = worker.observations.resolve(id, None).expect("held").clone();
 
         let mut click = at_element("left_click", &observation, "e1");
         click.element_ref = None;
@@ -9462,13 +9997,27 @@ mod tests {
 
     // A drill by a request bound to a window reads inside a control only when it
     // was listed under that window's binding: it would otherwise list, and hand
-    // out references to, controls of a window the request is not bound to.
+    // out references to, controls of a window the request is not bound to. The
+    // binding is live, as a drill proves first, so the refusal is the listing's.
     #[test]
     fn a_bound_drill_reads_only_inside_a_control_listed_under_its_window() {
         let gate = Gate::new("boot-1".to_string(), Arc::new(SystemClock::new()));
         let app = fixture_app();
         let (mut worker, listing) = worker_listing(&gate, &app);
-        worker.target = bound_worker(&gate).target.take();
+        let mut target = bound_worker(&gate).target.take().expect("a binding");
+        target.pid = FIXTURE_PID;
+        target.started_at = app.started_at();
+        worker.windows = window_server::Recorder::new(vec![window_server::window(
+            20,
+            FIXTURE_PID,
+            window_server::Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+        )]);
+        worker.target = Some(target);
         let mut request = running("elements", None);
         request.observation_id = Some(listing.id.clone());
         request.target_id = Some("t1".to_string());
@@ -9822,7 +10371,7 @@ mod tests {
             .to_string();
         Ok(worker
             .observations
-            .resolve(&id)
+            .resolve(&id, None)
             .expect("just minted")
             .clone())
     }
@@ -9981,7 +10530,7 @@ mod tests {
         assert_eq!(refused.code, "cancelled");
 
         let done = gate.finish();
-        let receipt = receipt(&request, &done, None).expect("a mutation earns one");
+        let receipt = receipt(&request, &done, None, None).expect("a mutation earns one");
         assert_eq!(receipt.dispatch, wire::Dispatch::Sent, "the input went out");
         assert_eq!(receipt.effect, wire::Effect::Unknown);
         assert!(
@@ -10180,7 +10729,7 @@ mod tests {
         assert_eq!(checked.kind, wire::Check::None);
         assert_eq!(checked.settle, None);
 
-        let receipt = receipt(&request, &done, None).expect("a mutation earns one");
+        let receipt = receipt(&request, &done, None, None).expect("a mutation earns one");
         assert_eq!(
             receipt.effect,
             wire::Effect::Unknown,
@@ -11987,6 +12536,1191 @@ mod tests {
             let refused = dispatch(body.clone()).expect_err(&body.to_string());
             assert_eq!(refused.code, "accessibility_unavailable", "{body}");
         }
+    }
+
+    // --- protocol 13: a window bound semantic --------------------------------
+
+    /// The test screen, counting every frame taken of it.
+    #[cfg(target_os = "macos")]
+    #[derive(Default)]
+    struct CountedScreen {
+        taken: std::cell::Cell<usize>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Frames for CountedScreen {
+        fn capture(&self, display_id: u32) -> Result<image::RgbaImage, Failure> {
+            self.taken.set(self.taken.get() + 1);
+            BlankScreen.capture(display_id)
+        }
+    }
+
+    /// A clock that keeps no time and takes one step the first time anything
+    /// sleeps on it: something that changes while a wait is reading.
+    #[cfg(target_os = "macos")]
+    struct OnFirstSleep {
+        step: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl OnFirstSleep {
+        fn new(step: impl FnOnce() + Send + 'static) -> Arc<OnFirstSleep> {
+            Arc::new(OnFirstSleep {
+                step: std::sync::Mutex::new(Some(Box::new(step))),
+            })
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl gate::Clock for OnFirstSleep {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+
+        fn now_ns(&self) -> u128 {
+            0
+        }
+
+        fn now_mach(&self) -> u64 {
+            0
+        }
+
+        fn sleep(&self, _ms: u64) {
+            let step = self.step.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(step) = step {
+                step();
+            }
+        }
+    }
+
+    /// The process that owns window 20.
+    #[cfg(target_os = "macos")]
+    const SEMANTIC_PID: i32 = 200;
+
+    /// One session with window 20 of an application whose accessibility window is
+    /// at its frame and holds a button (e1) and a field (e2); a window of its own
+    /// (21) and a sheet (node 3) it has not shown yet. Every request goes through
+    /// the reader and `serve`, and every reply is kept, so what was captured and
+    /// sent can be counted.
+    #[cfg(target_os = "macos")]
+    struct Semantic {
+        gate: Gate,
+        worker: Worker,
+        app: Rc<ax::Recorder>,
+        listed: Arc<window_server::Recorder>,
+        screen: Rc<CountedScreen>,
+        launcher: Arc<indicator::Scripted>,
+        emitter: capture::Emitter,
+        authorization: u64,
+        replies: Vec<Value>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Semantic {
+        fn new() -> Semantic {
+            let gate = boot_gate();
+            let bounds = window_server::Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            };
+            let app = ax::Recorder::new(
+                SEMANTIC_PID,
+                vec![
+                    ax::Scripted {
+                        label: Some("Window 20".to_string()),
+                        frame: Some(ax::Frame {
+                            x: bounds.x,
+                            y: bounds.y,
+                            w: bounds.w,
+                            h: bounds.h,
+                        }),
+                        children: vec![1, 2],
+                        ..ax::Scripted::of("AXWindow")
+                    },
+                    ax::Scripted::button("Save", frame_at(100.0, 200.0)),
+                    ax::Scripted::field("Name", "ada", frame_at(100.0, 260.0)),
+                    ax::Scripted {
+                        label: Some("Discard changes?".to_string()),
+                        ..ax::Scripted::of("AXSheet")
+                    },
+                ],
+            );
+            app.windows_are(&[0]);
+            app.window_ids_are(&[(0, 20)]);
+            let dialog = window_server::Bounds {
+                x: 200.0,
+                y: 150.0,
+                w: 400.0,
+                h: 200.0,
+            };
+            let listed = window_server::Recorder::new(vec![
+                window_server::window(20, SEMANTIC_PID, bounds),
+                window_server::WindowFacts {
+                    on_screen: false,
+                    ..window_server::window(21, SEMANTIC_PID, dialog)
+                },
+            ]);
+            let screen = Rc::new(CountedScreen::default());
+            let launcher = indicator::Scripted::new();
+            let mut worker = frames_worker(&gate, app.clone(), screen.clone());
+            worker.windows = listed.clone();
+            worker.launcher = launcher.clone();
+
+            Semantic {
+                gate,
+                worker,
+                app,
+                listed,
+                screen,
+                launcher,
+                emitter: capture::Emitter::capturing(),
+                authorization: 1,
+                replies: Vec::new(),
+            }
+        }
+
+        /// Serve one request as the reader would have parsed it off the wire,
+        /// stamped with this boot and, where it earns one, the next sequence number.
+        fn serve(&mut self, body: Value) -> Value {
+            static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let mut frame = body;
+            let action = frame["action"].as_str().unwrap_or_default().to_string();
+            frame["type"] = json!("request");
+            frame["request_id"] = json!("r1");
+            frame["sidecar_generation"] = json!("boot-1");
+            frame["session_generation"] = json!(1);
+            frame["authorization_generation"] = json!(self.authorization);
+            if wire::carries_mutation_seq(&action) {
+                frame["mutation_seq"] = json!(NEXT_SEQ.fetch_add(1, Ordering::SeqCst) + 1);
+            }
+            let Ok(wire::Inbound::Request(request)) = wire::parse(&frame.to_string()) else {
+                panic!("the reader refused {frame}");
+            };
+
+            let reply = serve(&request, &self.gate, &self.emitter, &mut self.worker);
+            self.replies.push(reply.clone());
+            reply
+        }
+
+        /// Serve one request, and count the accessibility messages it sent.
+        fn counted(&mut self, body: Value) -> (Value, u64) {
+            let before = self.worker.ax.messages();
+            let reply = self.serve(body);
+            (reply, self.worker.ax.messages() - before)
+        }
+
+        /// Window 20 bound semantic, its badge up, and its controls listed. Answers
+        /// the listing's observation.
+        fn listing(&mut self) -> String {
+            let selected = self.serve(json!({
+                "action": "select_target", "window_id": 20, "mode": "semantic"
+            }));
+            assert_eq!(selected["ok"], json!(true), "{selected}");
+            self.launcher.press(indicator::Pressed::Ready);
+
+            let listing = self.serve(json!({"action": "elements", "target_id": "t1"}));
+            assert_eq!(listing["ok"], json!(true), "{listing}");
+            listing["observation_id"]
+                .as_str()
+                .expect("a listing names its observation")
+                .to_string()
+        }
+
+        /// Window 20 bound visual as t1, as `select_target` binds it but through a
+        /// scripted stream, so nothing is captured from the screen.
+        fn bind_visual(&mut self) {
+            let stream = window_frames::Recorder::new();
+            stream.deliver_sized(1_000, window_frames::Health::Live, 1600, 1200, 1600 * 4);
+            let display = self.worker.displays.at(0).expect("the scripted display");
+            let selected = target::select_visual(
+                20,
+                1,
+                "t1".to_string(),
+                &self.gate,
+                target::Selecting {
+                    windows: &self.worker.windows,
+                    ax: &self.worker.ax,
+                    identities: &self.worker.identities,
+                    cutoff_ms: None,
+                    launcher: &self.worker.launcher,
+                    emitter: &self.emitter,
+                },
+                target::Capturing {
+                    stream,
+                    display_id: display.id,
+                    facts: display.facts,
+                },
+            );
+            let selected = match selected {
+                Ok(selected) => selected,
+                Err(failure) => panic!("bound visual: {failure:?}"),
+            };
+            self.worker.target = Some(selected.target);
+            self.worker.target_generation = 1;
+        }
+
+        /// Frames captured, bytes of image encoded into the replies, and replies
+        /// that carried a picture.
+        fn pictures(&self) -> (usize, usize, usize) {
+            let encoded = self
+                .replies
+                .iter()
+                .filter_map(|reply| reply["data"].as_str())
+                .map(str::len)
+                .sum();
+            let attached = self
+                .replies
+                .iter()
+                .filter(|reply| {
+                    reply.get("data").is_some() || reply["observation_kind"] == json!("image")
+                })
+                .count();
+            (self.screen.taken.get(), encoded, attached)
+        }
+    }
+
+    // From finding the window to giving it back, a semantic binding captures no
+    // frame, encodes no image and attaches no picture to any reply. What it lists
+    // has no place on any screen, and what it does goes through the accessibility
+    // API alone. (No stream is started for it either: a semantic selection is
+    // given none to start, `target::tests` counts the one a visual selection does.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_binding_captures_nothing_from_finding_the_window_to_giving_it_back() {
+        let mut session = Semantic::new();
+
+        let placed = session.serve(json!({"action": "windows", "mode": "semantic", "display": 1}));
+        assert_eq!(placed["error"], json!("invalid_argument"), "{placed}");
+        let windows = session.serve(json!({"action": "windows", "mode": "semantic"}));
+        assert_eq!(windows["ok"], json!(true), "{windows}");
+        assert_eq!(
+            windows["windows"],
+            json!([{"id": 20, "app": "App200", "title": "Window 20", "focused": true,
+                    "identity": null}])
+        );
+        assert!(windows.get("observation_id").is_none(), "{windows}");
+
+        let selected = session.serve(json!({
+            "action": "select_target", "window_id": 20, "mode": "semantic"
+        }));
+        assert_eq!(selected["target_mode"], json!("semantic"), "{selected}");
+        assert_eq!(selected["methods"], json!(["ax"]));
+        assert_eq!(selected["ax_binding"], json!("bound"));
+        assert_eq!(selected["children"], json!([]));
+        assert!(selected.get("observation_id").is_none(), "{selected}");
+        session.launcher.press(indicator::Pressed::Ready);
+
+        let listing = session.serve(json!({"action": "elements", "target_id": "t1"}));
+        assert_eq!(listing["ok"], json!(true), "{listing}");
+        assert_eq!(listing["observation_kind"], json!("semantic"));
+        let elements = listing["elements"].as_array().expect("controls");
+        assert_eq!(elements.len(), 2, "every control kept: {listing}");
+        for element in elements {
+            for placed in ["bounds", "x", "y"] {
+                assert!(element.get(placed).is_none(), "{placed}: {element}");
+            }
+        }
+        let observation = listing["observation_id"].as_str().expect("an observation");
+
+        let pressed = session.serve(json!({
+            "action": "press", "target_id": "t1", "observation_id": observation,
+            "element_ref": "e1"
+        }));
+        assert_eq!(pressed["ok"], json!(true), "{pressed}");
+        assert_eq!(pressed["receipt"]["target_mode"], json!("semantic"));
+        assert_eq!(pressed["receipt"]["input_method"], json!("ax"));
+        let typed = session.serve(json!({
+            "action": "set_value", "target_id": "t1", "observation_id": observation,
+            "element_ref": "e2", "value": "grace"
+        }));
+        assert_eq!(typed["ok"], json!(true), "{typed}");
+        assert_eq!(session.app.performed().len(), 2);
+
+        let released = session.serve(json!({"action": "release_target"}));
+        assert_eq!(released["released"], json!(true));
+        assert_eq!(session.launcher.stops(), 1, "the badge came down");
+
+        assert_eq!(session.pictures(), (0, 0, 0));
+        // And the counters count: a picture of the display, asked for once nothing
+        // is bound, is captured, encoded and attached.
+        let display = session.serve(json!({"action": "screenshot"}));
+        assert_eq!(display["ok"], json!(true), "{display}");
+        let (captured, encoded, attached) = session.pictures();
+        assert!(
+            captured > 0 && encoded > 0 && attached > 0,
+            "{:?}",
+            session.pictures()
+        );
+    }
+
+    // What needs a picture of the window, a point in one, or the person's own
+    // pointer and keys, named before anything runs; the verbs on a reference and a
+    // listing need none of it.
+    #[test]
+    fn what_needs_a_picture_is_named_from_the_request_alone() {
+        let named = |body: Value| picture_need(&request_for(&body)).map(str::to_string);
+        let at = json!({"target_id": "t1", "observation_id": "o-1", "element_ref": "e1"});
+        let with = |extra: Value| {
+            let mut body = at.clone();
+            body.as_object_mut()
+                .expect("an object")
+                .extend(extra.as_object().expect("an object").clone());
+            body
+        };
+
+        for (body, need) in [
+            (json!({"action": "screenshot"}), "screenshot"),
+            (with(json!({"action": "left_click"})), "left_click"),
+            (with(json!({"action": "scroll"})), "scroll"),
+            (json!({"action": "inspect", "x": 1, "y": 1}), "inspect"),
+            (json!({"action": "key", "chord": "cmd+s"}), "key"),
+            (json!({"action": "paste", "text": "grace"}), "paste"),
+            (
+                json!({"action": "type", "text": "grace"}),
+                "type at the focus",
+            ),
+            (
+                with(json!({"action": "press", "check": "image"})),
+                "an image check",
+            ),
+            (
+                json!({"action": "elements", "region": {"x": 0, "y": 0, "w": 9, "h": 9}}),
+                "a region",
+            ),
+        ] {
+            assert_eq!(named(body.clone()).as_deref(), Some(need), "{body}");
+        }
+
+        for body in [
+            with(json!({"action": "press"})),
+            with(json!({"action": "set_value", "value": "grace"})),
+            with(json!({"action": "type", "text": "grace"})),
+            with(json!({"action": "toggle", "on": true, "check": "semantic"})),
+            json!({"action": "elements", "target_id": "t1", "region": null}),
+            json!({"action": "wait_for", "until": {"kind": "menu_open"}}),
+        ] {
+            assert_eq!(named(body.clone()), None, "{body}");
+        }
+    }
+
+    // A semantic binding serves what it was classified to serve and nothing else.
+    // Every action that can name a window is classified here, so one added later
+    // fails this test until it is; until then a semantic binding refuses it.
+    #[test]
+    fn every_action_that_names_a_window_is_classified_for_a_semantic_binding() {
+        let classified: [(&str, Option<&str>); 21] = [
+            ("screenshot", Some("screenshot")),
+            ("elements", None),
+            ("inspect", Some("inspect")),
+            ("left_click", Some("left_click")),
+            ("right_click", Some("right_click")),
+            ("double_click", Some("double_click")),
+            ("mouse_move", Some("mouse_move")),
+            ("left_click_drag", Some("left_click_drag")),
+            ("scroll", Some("scroll")),
+            ("type", Some("type at the focus")),
+            ("key", Some("key")),
+            ("paste", Some("paste")),
+            ("press", None),
+            ("set_value", None),
+            ("focus", None),
+            ("select", None),
+            ("toggle", None),
+            ("expand", None),
+            ("collapse", None),
+            ("scroll_to", None),
+            ("wait_for", None),
+        ];
+
+        for action in wire::TARGETABLE_ACTIONS {
+            let Some((_, answer)) = classified.iter().find(|(named, _)| *named == action) else {
+                panic!("{action} can name a window and is not classified for a semantic binding");
+            };
+            let request = request_for(&json!({"action": action, "target_id": "t1"}));
+            assert_eq!(picture_need(&request), *answer, "{action}");
+        }
+        let unclassified = request_for(&json!({"action": "swipe", "target_id": "t1"}));
+        assert_eq!(picture_need(&unclassified), Some("swipe"));
+    }
+
+    // Whatever needs a picture of the window or a point in one is refused by name
+    // on a semantic binding: never served by starting a capture, never sent, never
+    // clicked by reference instead. (The keys, which only that refusal stands in
+    // front of, are held to it above without being sent here at all.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_binding_refuses_what_needs_a_picture_and_sends_nothing() {
+        let mut session = Semantic::new();
+        let observation = session.listing();
+        let at = |extra: Value| {
+            let mut body = json!({"target_id": "t1", "observation_id": observation});
+            body.as_object_mut()
+                .expect("an object")
+                .extend(extra.as_object().expect("an object").clone());
+            body
+        };
+
+        for body in [
+            json!({"action": "screenshot", "target_id": "t1"}),
+            at(json!({"action": "left_click", "element_ref": "e1"})),
+            at(json!({"action": "double_click", "element_ref": "e1"})),
+            at(json!({"action": "mouse_move", "element_ref": "e1"})),
+            at(json!({"action": "scroll", "element_ref": "e1", "direction": "down"})),
+            at(json!({"action": "inspect", "x": 10, "y": 10})),
+            at(json!({"action": "press", "element_ref": "e1", "check": "image"})),
+            json!({"action": "elements", "target_id": "t1",
+                   "region": {"x": 0, "y": 0, "w": 10, "h": 10}}),
+        ] {
+            let refused = session.serve(body.clone());
+            assert_eq!(
+                refused["error"],
+                json!("visual_binding_required"),
+                "{body}: {refused}"
+            );
+            let detail = refused["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("mode visual"), "{detail}");
+            if let Some(receipt) = refused.get("receipt") {
+                assert_eq!(receipt["dispatch"], json!("not_sent"), "{body}");
+                assert_eq!(receipt["target_mode"], json!("semantic"), "{body}");
+            }
+        }
+
+        assert!(session.app.performed().is_empty());
+        assert_eq!(session.pictures(), (0, 0, 0));
+    }
+
+    // Stop on the badge holds a semantic task exactly as it holds a visual one:
+    // the owner is told, and the next verb is refused with nothing sent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stop_on_the_badge_bars_the_next_verb_of_a_semantic_task() {
+        let mut session = Semantic::new();
+        let observation = session.listing();
+        let press = json!({
+            "action": "press", "target_id": "t1", "observation_id": observation,
+            "element_ref": "e1"
+        });
+        assert_eq!(session.serve(press.clone())["ok"], json!(true));
+
+        session.launcher.press(indicator::Pressed::Stop);
+        let stop = session
+            .emitter
+            .captured()
+            .into_iter()
+            .find(|frame| frame["event"] == json!("operator_stop"))
+            .expect("the owner is told");
+        session.authorization = stop["authorization_generation"]
+            .as_u64()
+            .expect("the authority the barrier was installed under");
+
+        let refused = session.serve(press);
+        assert_eq!(refused["error"], json!("paused"), "{refused}");
+        assert_eq!(refused["receipt"]["dispatch"], json!("not_sent"));
+        assert_eq!(session.app.performed().len(), 1, "nothing after the Stop");
+        assert_eq!(session.pictures(), (0, 0, 0));
+    }
+
+    // A badge that went away takes the binding's right to act with it: refused by
+    // name, one restart, nothing sent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_binding_whose_badge_went_away_acts_on_nothing() {
+        let mut session = Semantic::new();
+        let observation = session.listing();
+
+        session.launcher.exits();
+        let refused = session.serve(json!({
+            "action": "press", "target_id": "t1", "observation_id": observation,
+            "element_ref": "e1"
+        }));
+
+        assert_eq!(
+            refused["error"],
+            json!("control_surface_unavailable"),
+            "{refused}"
+        );
+        assert_eq!(session.launcher.spawns(), 2, "one restart");
+        assert!(session.app.performed().is_empty());
+    }
+
+    // A dialog the application opens is reported on a semantic binding as on a
+    // visual one, with no picture: a window of its own as a child of the bound
+    // window, and a sheet inside it among the surfaces the next verb's receipt
+    // lists.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_dialog_the_application_opens_is_reported_without_a_picture() {
+        let mut session = Semantic::new();
+        let observation = session.listing();
+
+        session.listed.change(21, |window| window.on_screen = true);
+        let listing = session.serve(json!({"action": "elements", "target_id": "t1"}));
+        assert_eq!(listing["children"][0]["window_id"], json!(21), "{listing}");
+
+        session.app.change(0, |window| window.children.push(3));
+        let pressed = session.serve(json!({
+            "action": "press", "target_id": "t1", "observation_id": observation,
+            "element_ref": "e1"
+        }));
+        assert_eq!(
+            pressed["receipt"]["surfaces"],
+            json!([{"kind": "dialog", "native_kind": "AXSheet", "label": "Discard changes?"}]),
+            "{pressed}"
+        );
+        assert_eq!(session.pictures(), (0, 0, 0));
+    }
+
+    // A wait and a drill prove the binding they name before they read anything, as
+    // every request on a binding does: a window closed, minimized or bound again
+    // since is refused by name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_wait_and_a_drill_prove_the_binding_they_name_first() {
+        for (how, code) in [
+            ("closed", "target_unavailable"),
+            ("minimized", "target_minimized"),
+            ("bound again", "target_unavailable"),
+        ] {
+            let mut session = Semantic::new();
+            let observation = session.listing();
+            match how {
+                "closed" => session.app.vanish(0),
+                "minimized" => session.listed.change(20, |window| window.on_screen = false),
+                _ => {
+                    let again = session.serve(json!({
+                        "action": "select_target", "window_id": 20, "mode": "semantic"
+                    }));
+                    assert_eq!(again["target_id"], json!("t2"), "{again}");
+                }
+            }
+
+            for body in [
+                json!({"action": "wait_for", "target_id": "t1",
+                       "until": {"kind": "appears", "role": "button", "name": "save",
+                                 "timeout_ms": 1}}),
+                json!({"action": "elements", "target_id": "t1", "observation_id": observation,
+                       "root": "e1"}),
+            ] {
+                let refused = session.serve(body.clone());
+                assert_eq!(refused["error"], json!(code), "{how}: {body}: {refused}");
+            }
+        }
+    }
+
+    // A verb with a condition reads it before its input, and proves the binding
+    // the request names before that, as a wait does: a window closed, minimized
+    // or bound again since is refused by name, the condition is never read in it,
+    // and nothing is sent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_verb_proves_its_binding_before_it_reads_its_condition() {
+        for (how, code) in [
+            ("closed", "target_unavailable"),
+            ("minimized", "target_minimized"),
+            ("bound again", "target_unavailable"),
+        ] {
+            let mut session = Semantic::new();
+            let observation = session.listing();
+            match how {
+                "closed" => session.app.vanish(0),
+                "minimized" => session.listed.change(20, |window| window.on_screen = false),
+                _ => {
+                    let again = session.serve(json!({
+                        "action": "select_target", "window_id": 20, "mode": "semantic"
+                    }));
+                    assert_eq!(again["target_id"], json!("t2"), "{again}");
+                }
+            }
+            let press = json!({
+                "action": "press", "target_id": "t1", "observation_id": observation,
+                "element_ref": "e1"
+            });
+            let (plain, proving) = session.counted(press.clone());
+            assert_eq!(plain["error"], json!(code), "{how}: {plain}");
+
+            let mut conditioned = press;
+            conditioned["check"] = json!({
+                "kind": "semantic",
+                "until": {"kind": "appears", "role": "dialog", "timeout_ms": 1}
+            });
+            let (refused, read) = session.counted(conditioned);
+
+            assert_eq!(refused["error"], json!(code), "{how}: {refused}");
+            assert_eq!(refused["receipt"]["dispatch"], json!("not_sent"), "{how}");
+            assert_eq!(read, proving, "{how}: the condition was read in it");
+            assert!(session.app.performed().is_empty(), "{how}");
+        }
+    }
+
+    // A visual wait proves its binding before it waits, and draws what it found
+    // in the window as it is once found: a window that moved during the wait has
+    // its rows where the next listing puts them, and a control outside the window
+    // as it was bound is not dropped for that.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_visual_wait_draws_what_it_found_where_the_window_is_once_found() {
+        let mut session = Semantic::new();
+        session.bind_visual();
+        // Where the button is once the window has moved 300 points right: outside
+        // the window as it was bound, inside it as it is.
+        session
+            .app
+            .change(1, |save| save.frame = Some(frame_at(900.0, 200.0)));
+        let listed = session.listed.clone();
+        let moved = OnFirstSleep::new(move || listed.change(20, |window| window.bounds.x = 300.0));
+        session.app.costs_per_node(0, moved);
+
+        let met = session.serve(json!({
+            "action": "wait_for", "target_id": "t1",
+            "until": {"kind": "appears", "role": "button", "name": "save"}
+        }));
+        assert_eq!(met["met"], json!(true), "{met}");
+        let now = session.serve(json!({"action": "elements", "target_id": "t1"}));
+
+        let save = |reply: &Value| {
+            reply["elements"].as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["label"] == json!("Save"))
+                    .cloned()
+            })
+        };
+        let found = save(&met).expect("the button, in the window as it is now");
+        let listed_now = save(&now).expect("the button, in the next listing");
+        for placed in ["x", "y", "bounds"] {
+            assert_eq!(found[placed], listed_now[placed], "{placed}: {met} {now}");
+        }
+    }
+
+    // An action proves its binding before it reads its condition, and a wait after
+    // its input reads the scene of the binding the request names, never whatever
+    // is bound now: a window bound again since is refused there too, before
+    // anything is read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_condition_reads_no_scene_for_a_binding_bound_again() {
+        let mut session = Semantic::new();
+        session.listing();
+        let again = session.serve(json!({
+            "action": "select_target", "window_id": 20, "mode": "semantic"
+        }));
+        assert_eq!(again["target_id"], json!("t2"), "{again}");
+
+        let stale = request_for(&json!({"action": "press", "target_id": "t1"}));
+        let refused = scene_for(&stale, &session.worker)
+            .err()
+            .expect("not the binding held");
+        assert_eq!(refused.code, "target_unavailable");
+        let current = request_for(&json!({"action": "press", "target_id": "t2"}));
+        assert!(scene_for(&current, &session.worker).is_ok());
+    }
+
+    // A semantic binding hands out no point, whatever a request names: not one in
+    // a picture of the display, and not one a visual binding of the window listed
+    // before it was bound again.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_binding_hands_out_no_point_whatever_listing_it_names() {
+        let mut session = Semantic::new();
+        session.bind_visual();
+        let visual = session.serve(json!({"action": "elements", "target_id": "t1"}));
+        assert!(
+            visual["elements"][0].get("x").is_some(),
+            "a visual listing places its controls: {visual}"
+        );
+        let display = session.serve(json!({"action": "screenshot"}));
+        assert_eq!(display["ok"], json!(true), "{display}");
+        let selected = session.serve(json!({
+            "action": "select_target", "window_id": 20, "mode": "semantic"
+        }));
+        assert_eq!(selected["target_id"], json!("t2"), "{selected}");
+
+        for named in [&visual, &display] {
+            let met = session.serve(json!({
+                "action": "wait_for", "target_id": "t2",
+                "observation_id": named["observation_id"],
+                "until": {"kind": "appears", "role": "button", "name": "save"}
+            }));
+            assert_eq!(met["met"], json!(true), "{met}");
+            let listed = met["elements"].as_array().expect("what appeared");
+            assert!(!listed.is_empty(), "{met}");
+            for element in listed {
+                for placed in ["bounds", "x", "y"] {
+                    assert!(element.get(placed).is_none(), "{placed}: {element}");
+                }
+            }
+        }
+    }
+
+    // Keys go to the person's focus, which a semantic binding never sends to:
+    // `before_dispatch` refuses a text, a chord or a paste on one first, so the
+    // keyboard they would be posted through is a backstop a debug build asserts is
+    // never reached. Nothing is posted: the platform is only asked for.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "past before_dispatch")]
+    fn keys_never_reach_a_semantic_binding() {
+        let gate = idle_gate();
+        let mut worker = idle_worker(&gate);
+        let (display, geometry, _nothing) = no_frame();
+        let semantic = View {
+            on: Some(display),
+            index: 0,
+            geometry: Some(geometry),
+            frames: Rc::new(target::Pictureless),
+            bound: Some(target::Live::Semantic),
+        };
+        let _never = keyboard(&semantic, &mut worker);
+    }
+
+    // Every reply that looks at the bound window says the binding's mode beside
+    // its target_id: a listing, a drill, a wait met or not, and a screenshot of a
+    // visual binding. A reply at the display says neither.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reply_about_the_bound_window_says_its_mode() {
+        let mut session = Semantic::new();
+        let observation = session.listing();
+        let listing = session.replies.last().cloned().expect("the listing");
+        let drilled = session.serve(json!({
+            "action": "elements", "target_id": "t1", "observation_id": observation,
+            "root": "e1"
+        }));
+        let met = session.serve(json!({
+            "action": "wait_for", "target_id": "t1",
+            "until": {"kind": "appears", "role": "button", "name": "save"}
+        }));
+        let not_met = session.serve(json!({
+            "action": "wait_for", "target_id": "t1",
+            "until": {"kind": "appears", "role": "dialog", "timeout_ms": 1}
+        }));
+        for reply in [&listing, &drilled, &met, &not_met] {
+            assert_eq!(reply["target_id"], json!("t1"), "{reply}");
+            assert_eq!(reply["target_mode"], json!("semantic"), "{reply}");
+        }
+        let at_display = session.serve(json!({
+            "action": "wait_for",
+            "until": {"kind": "appears", "role": "dialog", "timeout_ms": 1}
+        }));
+        assert_eq!(at_display["ok"], json!(true), "{at_display}");
+        for noted in ["target_id", "target_mode"] {
+            assert!(at_display.get(noted).is_none(), "{noted}: {at_display}");
+        }
+
+        let mut session = Semantic::new();
+        session.bind_visual();
+        for body in [
+            json!({"action": "elements", "target_id": "t1"}),
+            json!({"action": "screenshot", "target_id": "t1"}),
+        ] {
+            let reply = session.serve(body.clone());
+            assert_eq!(reply["target_mode"], json!("visual"), "{body}: {reply}");
+        }
+    }
+
+    // What was listed under a semantic binding serves only a request that names
+    // that binding: not one that names none, which would act at the display, and
+    // not one that names the window bound again. Refused, with nothing sent.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_listing_serves_only_requests_that_name_its_binding() {
+        let mut session = Semantic::new();
+        let observation = session.listing();
+
+        for body in [
+            json!({"action": "press", "observation_id": observation, "element_ref": "e1"}),
+            json!({"action": "elements", "observation_id": observation, "root": "e1"}),
+            json!({"action": "wait_for", "observation_id": observation,
+                   "until": {"kind": "appears", "role": "button", "name": "save",
+                             "timeout_ms": 1}}),
+        ] {
+            let refused = session.serve(body.clone());
+            assert_eq!(
+                refused["error"],
+                json!("stale_element"),
+                "{body}: {refused}"
+            );
+            if let Some(receipt) = refused.get("receipt") {
+                assert_eq!(receipt["dispatch"], json!("not_sent"), "{body}");
+            }
+        }
+        // A click is refused where its observation is read, before it aims: never
+        // served here, since it would move the person's pointer if it were not.
+        let click = request_for(&json!({
+            "action": "left_click", "observation_id": observation, "element_ref": "e1"
+        }));
+        let refused = observed(&click, &session.worker).expect_err("not this binding's request");
+        assert_eq!(refused.code, "stale_element");
+
+        let again = session.serve(json!({
+            "action": "select_target", "window_id": 20, "mode": "semantic"
+        }));
+        assert_eq!(again["target_id"], json!("t2"), "{again}");
+        session.launcher.press(indicator::Pressed::Ready);
+        let rebound = session.serve(json!({
+            "action": "press", "target_id": "t2", "observation_id": observation,
+            "element_ref": "e1"
+        }));
+        assert_eq!(rebound["error"], json!("stale_element"), "{rebound}");
+        assert_eq!(rebound["receipt"]["dispatch"], json!("not_sent"));
+
+        assert!(session.app.performed().is_empty());
+    }
+
+    // A semantic selection, like the listing it is made from, names no display: a
+    // null one is none, and any other is refused rather than read or dropped.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_selection_and_listing_name_no_display() {
+        let mut session = Semantic::new();
+        for body in [
+            json!({"action": "windows", "mode": "semantic", "display": 1}),
+            json!({"action": "select_target", "window_id": 20, "mode": "semantic",
+                   "display": 1}),
+        ] {
+            let refused = session.serve(body.clone());
+            assert_eq!(
+                refused["error"],
+                json!("invalid_argument"),
+                "{body}: {refused}"
+            );
+            let detail = refused["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("names no display"), "{detail}");
+        }
+        assert!(session.worker.target.is_none(), "nothing bound");
+
+        let listed = session.serve(json!({"action": "windows", "mode": "semantic",
+                                          "display": null}));
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let selected = session.serve(json!({
+            "action": "select_target", "window_id": 20, "mode": "semantic", "display": null
+        }));
+        assert_eq!(selected["ok"], json!(true), "{selected}");
+        assert_eq!(session.pictures(), (0, 0, 0));
+    }
+
+    /// Window 20's process proves an identity, read at once: whatever a request
+    /// reports of it is cut short only by the request's own deadline.
+    #[cfg(target_os = "macos")]
+    fn identified(session: &mut Semantic) {
+        session.worker.identities = app_identity::Reader::within(
+            app_identity::Scripted::new(vec![(
+                SEMANTIC_PID,
+                app_identity::signed("com.example.app"),
+            )]),
+            Duration::from_secs(10),
+        );
+    }
+
+    // A selection waits for its process's identity only until the request's
+    // deadline: an identity still being read then binds with none rather than
+    // answer late. The accessibility window is matched first, while the deadline
+    // is ahead, and the gate's clock stands still here, so only the identity's own
+    // wait (the 50 ms the deadline leaves) runs out. Both modes build their
+    // selection in `selecting`, so the visual one, which no test can start without
+    // ScreenCaptureKit, keeps the same cutoff.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_selection_waits_for_its_identity_only_until_its_deadline() {
+        let mut session = Semantic::new();
+        identified(&mut session);
+        let select = json!({"action": "select_target", "window_id": 20, "mode": "semantic"});
+        let proved = session.serve(select.clone());
+        assert_eq!(
+            proved["identity"]["bundle_id"],
+            json!("com.example.app"),
+            "{proved}"
+        );
+
+        let reading = app_identity::Scripted::stuck_on(Vec::new(), vec![SEMANTIC_PID]);
+        session.worker.identities =
+            app_identity::Reader::within(reading.clone(), Duration::from_secs(10));
+        session.gate = Gate::new("boot-1".to_string(), StepClock::new());
+        let mut due = select;
+        due["deadline_ms"] = json!(300);
+        let cut = session.serve(due);
+        reading.release();
+
+        assert_eq!(cut["ok"], json!(true), "{cut}");
+        assert_eq!(cut["identity"], Value::Null, "{cut}");
+    }
+
+    // A semantic selection matches its accessibility window before it reads the
+    // process's identity: one that proves none is refused with the identity never
+    // asked for, so a process whose signature read never returns costs it nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_selection_that_proves_no_window_never_asks_for_its_identity() {
+        let mut session = Semantic::new();
+        session.app.window_ids_are(&[(0, 99)]);
+        let reading = app_identity::Scripted::stuck_on(Vec::new(), vec![SEMANTIC_PID]);
+        session.worker.identities =
+            app_identity::Reader::within(reading.clone(), Duration::from_secs(10));
+        session.gate = Gate::new("boot-1".to_string(), StepClock::new());
+
+        let refused = session.serve(json!({
+            "action": "select_target", "window_id": 20, "mode": "semantic", "deadline_ms": 300
+        }));
+        reading.release();
+
+        assert_eq!(
+            refused["error"],
+            json!("ax_binding_unavailable"),
+            "{refused}"
+        );
+        assert_eq!(
+            reading.asked(),
+            Vec::<i32>::new(),
+            "the identity is never asked"
+        );
+        assert!(session.worker.target.is_none());
+    }
+
+    // A listing waits for its rows' identities only until the request's
+    // deadline: one already due lists them with none rather than answer late.
+    // Both listings read their identities in `with_identities`, so the visual one,
+    // which reads the real window list, keeps the same cutoff.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_listing_waits_for_its_identities_only_until_its_deadline() {
+        let mut session = Semantic::new();
+        identified(&mut session);
+        let list = json!({"action": "windows", "mode": "semantic"});
+        let proved = session.serve(list.clone());
+        assert_eq!(
+            proved["windows"][0]["identity"]["bundle_id"],
+            json!("com.example.app"),
+            "{proved}"
+        );
+
+        let mut due = list;
+        due["deadline_ms"] = json!(1);
+        let cut = session.serve(due);
+        assert_eq!(cut["windows"][0]["id"], json!(20), "{cut}");
+        assert_eq!(cut["windows"][0]["identity"], Value::Null, "{cut}");
+    }
+
+    // A window server that will not list its windows is said as the visual listing
+    // says it, and never as a binding that went away: the request named none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_semantic_listing_answers_as_the_visual_one_does() {
+        let mut session = Semantic::new();
+        session
+            .listed
+            .refuses("the window server refused the window listing");
+
+        let refused = session.serve(json!({"action": "windows", "mode": "semantic"}));
+
+        assert_eq!(
+            refused["error"],
+            json!("enumerate windows: the window server refused the window listing"),
+            "{refused}"
+        );
+    }
+
+    // The handshake says which modes a window can be bound in here.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_macos_the_handshake_offers_both_binding_modes() {
+        let v = hello(&test_launcher(), &test_pixels(), &*test_ax()).unwrap();
+        assert_eq!(
+            v["capabilities"]["target_modes"],
+            json!(["semantic", "visual"])
+        );
+    }
+
+    // A macOS that no longer has the private function a semantic binding is made
+    // through offers the mode no more, and refuses a semantic selection and
+    // listing by name, before the window server is asked. Visual is still offered.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn without_the_window_id_function_no_window_is_bound_or_listed_semantic() {
+        let gate = boot_gate();
+        let app = ax::Recorder::new(SEMANTIC_PID, Vec::new());
+        app.reads_no_window_ids();
+        let mut worker = worker_with(&gate, app);
+        let windows = window_server::Recorder::new(vec![window_server::window(
+            20,
+            SEMANTIC_PID,
+            window_server::Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+        )]);
+        worker.windows = windows.clone();
+        let emitter = capture::Emitter::new();
+
+        let hello = handle(
+            &request_for(&json!({"action": "hello"})),
+            &gate,
+            &emitter,
+            &mut worker,
+        )
+        .expect("the handshake answers");
+        assert_eq!(hello["capabilities"]["target_modes"], json!(["visual"]));
+
+        for body in [
+            json!({"action": "select_target", "window_id": 20, "mode": "semantic"}),
+            json!({"action": "windows", "mode": "semantic"}),
+        ] {
+            let refused = handle(&request_for(&body), &gate, &emitter, &mut worker)
+                .expect_err("nothing is bound semantic without the function");
+            assert_eq!(refused.code, "semantic_binding_unavailable", "{body}");
+            let detail = refused.detail.unwrap_or_default();
+            assert!(detail.contains("_AXUIElementGetWindow"), "{detail}");
+            assert!(detail.contains("mode visual"), "{detail}");
+        }
+        assert_eq!(windows.calls(), 0);
+        assert!(worker.target.is_none());
+    }
+
+    // Two windows of one application at one frame and with no title, as a person
+    // without Screen Recording lists them: the selection binds the one whose
+    // accessibility window names its id, and the listing is that window's.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_selection_of_one_of_two_untitled_windows_at_one_frame_lists_its_own() {
+        let mut session = Semantic::new();
+        let frame = ax::Frame {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        };
+        let untitled = |children| ax::Scripted {
+            frame: Some(frame),
+            children,
+            ..ax::Scripted::of("AXWindow")
+        };
+        let app = ax::Recorder::new(
+            SEMANTIC_PID,
+            vec![
+                untitled(vec![2]),
+                untitled(vec![3]),
+                ax::Scripted::button("Delete", frame_at(100.0, 200.0)),
+                ax::Scripted::button("Save", frame_at(100.0, 200.0)),
+            ],
+        );
+        app.windows_are(&[0, 1]);
+        app.window_ids_are(&[(0, 21), (1, 20)]);
+        session.worker.ax = app.clone();
+        session.app = app;
+        let bounds = window_server::Bounds {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        };
+        let untitled = |id| window_server::WindowFacts {
+            title: String::new(),
+            ..window_server::window(id, SEMANTIC_PID, bounds)
+        };
+        session.worker.windows = window_server::Recorder::new(vec![untitled(21), untitled(20)]);
+
+        session.listing();
+
+        let listing = session.replies.last().expect("the listing");
+        let labels: Vec<&Value> = listing["elements"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .map(|element| &element["label"])
+            .collect();
+        assert_eq!(labels, vec![&json!("Save")], "{listing}");
+    }
+
+    // A Stop while a semantic listing waits for its identities ends it as it ends
+    // any listing, in the same wait: refused, never answered late.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stop_ends_a_semantic_listing_that_waits_for_identities() {
+        let session = Semantic::new();
+        session.gate.control(wire::ControlAction::Pause, None);
+
+        let refused = semantic_windows(&json!({}), &session.gate, &session.worker)
+            .expect_err("a Stop ends the listing");
+
+        assert_eq!(refused.code, "cancelled");
+    }
+
+    // On X11 a bound window is proved the one bound through its frame stream
+    // (PROTOCOL.md §1.2), so no window is bound or listed semantic, and the window
+    // server is not asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_x11_no_window_is_bound_or_listed_semantic() {
+        let gate = Gate::new("boot-test".to_string(), Arc::new(SystemClock::new()));
+        let mut worker = idle_worker(&gate);
+        let windows = window_server::Recorder::new(vec![window_server::window(
+            20,
+            200,
+            window_server::Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+        )]);
+        worker.windows = windows.clone();
+        let env = linux::display::Env {
+            display: Some(":99".to_string()),
+            ..linux::display::Env::default()
+        };
+        worker.pixels = Pixels::X11(Box::new(linux::x11::Desktop::new(env.clone())), env);
+
+        for body in [
+            json!({"action": "select_target", "window_id": 20, "mode": "semantic"}),
+            json!({"action": "windows", "mode": "semantic"}),
+        ] {
+            let refused = handle(
+                &request_for(&body),
+                &gate,
+                &capture::Emitter::new(),
+                &mut worker,
+            )
+            .expect_err("nothing is bound semantic on X11");
+            assert_eq!(refused.code, "semantic_binding_unavailable", "{body}");
+            assert!(
+                refused
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("mode visual")),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(windows.calls(), 0);
+        assert!(worker.target.is_none());
+    }
+
+    // A session that binds no window answers a semantic selection and a semantic
+    // listing alike, as it answers every selection: no window is bound here in
+    // either mode. The window server is not asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_linux_off_x11_a_semantic_selection_and_listing_answer_alike() {
+        let gate = Gate::new("boot-test".to_string(), Arc::new(SystemClock::new()));
+        let mut worker = idle_worker(&gate);
+        let windows = window_server::Recorder::new(Vec::new());
+        worker.windows = windows.clone();
+
+        for body in [
+            json!({"action": "select_target", "window_id": 20, "mode": "semantic"}),
+            json!({"action": "windows", "mode": "semantic"}),
+        ] {
+            let refused = handle(
+                &request_for(&body),
+                &gate,
+                &capture::Emitter::new(),
+                &mut worker,
+            )
+            .expect_err("no window is bound here");
+            assert_eq!(refused.code, "target_binding_unavailable", "{body}");
+        }
+        assert_eq!(windows.calls(), 0);
     }
 
     // The handshake offers the new verbs exactly where controls can be read.

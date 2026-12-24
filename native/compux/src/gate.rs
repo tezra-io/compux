@@ -872,6 +872,7 @@ mod tests {
             check: wire::Check::None,
             target_id: None,
             until: None,
+            mode: None,
         }
     }
 

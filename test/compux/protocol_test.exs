@@ -460,11 +460,15 @@ defmodule Compux.ProtocolTest do
   end
 
   describe "validate/1 — bound targets (v11)" do
-    test "select_target takes a window id and nothing else" do
+    test "select_target takes a window id and a mode and nothing else" do
       assert {:ok, request} =
-               Protocol.validate(%{"action" => "select_target", "window_id" => 4711})
+               Protocol.validate(%{
+                 "action" => "select_target",
+                 "window_id" => 4711,
+                 "mode" => "visual"
+               })
 
-      assert request == %{"action" => "select_target", "window_id" => 4711}
+      assert request == %{"action" => "select_target", "window_id" => 4711, "mode" => "visual"}
 
       for bad <- [-1, "4711", 1.5, true] do
         params = %{"action" => "select_target", "window_id" => bad}
@@ -513,9 +517,14 @@ defmodule Compux.ProtocolTest do
       for action <- ~w(windows wait wait_for_change select_target release_target) do
         params =
           case action do
-            "wait" -> %{"action" => "wait", "ms" => 10}
-            "select_target" -> %{"action" => "select_target", "window_id" => 1}
-            other -> %{"action" => other}
+            "wait" ->
+              %{"action" => "wait", "ms" => 10}
+
+            "select_target" ->
+              %{"action" => "select_target", "window_id" => 1, "mode" => "visual"}
+
+            other ->
+              %{"action" => other}
           end
 
         assert {:error, reason} = Protocol.validate(Map.put(params, "target_id", "t1")),

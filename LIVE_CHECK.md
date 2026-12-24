@@ -1,5 +1,8 @@
 # Live check — browser capture (owner runs this)
 
+> Predates protocol 13: the versions below are the ones it ran against, and a
+> protocol 13 helper answers 13.
+
 Everything in this branch is proved by unit tests: the private-state classifier per
 browser family, the URL reduction to scheme + host + path, "a retitle is not a
 navigation", the four browser `field.value` postures (including the unreadable read that
@@ -304,6 +307,9 @@ the switch on is never touched.
 
 # Live check — held input is released on every path (M42 slice 2, R0)
 
+> Predates protocol 13: the steps' own `hello` lines say 11. `cx.py` below is kept
+> current, and every later section runs it.
+
 The unit tests prove the shape of this: for each of `left_click`, `left_click_drag`,
 `paste` and `key`, a refusal injected at **every** step of the sequence ends with
 nothing recorded as held and the clipboard as the user left it, the release order is
@@ -344,6 +350,16 @@ modifier down, no button held, and the clipboard still holding the owner's own t
   it re-execs into its own (unsigned, brand-new) identity, which has no grant — which
   step 3 uses on purpose. The terminal needs **Screen Recording** too now, because
   every step that clicks takes a screenshot first to have an image to aim at.
+* **macOS 27.3 moved the Accessibility grant.** A terminal already in Privacy &
+  Security, Accessibility (granted before 27.3) keeps it, and nothing here changes.
+  Otherwise that list takes only assistive technology: add the terminal under
+  **System & App Protection Override** instead, then either choose the apps the
+  steps touch, each at **At Any Time** (never **Ask First**: a prompt mid-step
+  spoils the step), or pick **Bypass System Protections** for the sitting and
+  remove it afterwards. macOS may show its own indicator while the terminal
+  controls another app; that is expected, and it is not compux's badge. Write down
+  which pane the grant came from: whether the accessibility API behaves the same
+  under the Override is part of what a run shows.
 * **Coordinates are pixels in the image the action names** — the screenshot the
   script takes for it, whose long edge is at most 1366, not physical pixels. Pick a
   point over empty desktop; it does not have to be precise for any step here.
@@ -376,7 +392,7 @@ def recv():
     return reply
 
 send({"type": "request", "request_id": "r1", "action": "hello",
-      "protocol_version": 11, "deadline_ms": 10000})
+      "protocol_version": 13, "deadline_ms": 10000})
 hello = recv()
 print("hello   ", json.dumps(hello))
 
@@ -434,12 +450,13 @@ side.stdin.close()
 PYEOF
 ```
 
-`select_target` and `release_target` are ordinary actions to this script: send one
-and every later line may carry `"target_id": "t1"`, and the script then takes its
-screenshots and listings in that window rather than on the display.
+`select_target` and `release_target` are ordinary actions to this script: send one,
+naming its `mode`, and every later line may carry `"target_id": "t1"`, and the
+script then takes its screenshots and listings in that window rather than on the
+display.
 
 The first line it prints is always the handshake, and it must say
-`"protocol_version": 11`, with a `capabilities.observations` of
+`"protocol_version": 13`, with a `capabilities.observations` of
 `{"max": 3, "ttl_ms": 30000}`. If it does not, the binary is not the one you just
 built. Every `image` or `elements` line names the reply the action after it is
 aimed at. If that line reads `"ok": false`, the sidecar could not capture — the
@@ -643,6 +660,9 @@ click without it.
 ---
 
 # Live check — the protocol-7 wire and Pause (M42 slice 2)
+
+> Predates protocol 13: the versions below are the ones it ran against, and a
+> protocol 13 helper answers 13.
 
 The wire itself is proved here, and more than by unit tests: this session drove the
 BUILT sidecar through the REAL `Compux.Transport` end to end — the handshake with a
@@ -1256,6 +1276,8 @@ hold; say which in the note.
 
 # Live check — one action with its check, settled, and timed (M42 slice 6)
 
+> Predates protocol 13: `cx.py` now says hello at 13, not the 10 below.
+
 **What this is for.** An action's check image used to be captured the instant the
 input left, with no wait for the application to react: a click on anything that
 repaints in more than a few milliseconds came back showing the screen BEFORE the
@@ -1612,7 +1634,7 @@ test can keep any of them: whether a covered window is really still captured,
 whether the badge really sits on the right window and really takes no focus,
 whether Stop on it really stops a drag when the daemon is suspended. The seams are
 proved without a screen (`window_server.rs`, `window_frames.rs`, `target.rs`,
-`indicator.rs` — 329 Rust tests); this is the half that needs a person.
+`indicator.rs`); this is the half that needs a person.
 
 Expected outcome in one line: with one window bound, the helper sees it even when
 something covers it, refuses to click through whatever is in front, shows the
@@ -1646,25 +1668,31 @@ that badge's Stop even when the daemon cannot answer.
   answers **`screen_recording_not_granted`** is the grant and nothing else, and
   the remedy is System Settings, Privacy & Security, Screen Recording, then a
   restart of the helper. `capture_unavailable` is a different fault and step 2
-  says what to do about it.
-* `cx.py` from the slice-2 section drives everything below; it speaks protocol 11
-  and takes `select_target` like any other action. Keep ONE sidecar for a whole
-  step: a target is per process, and a second run of the script binds nothing the
-  first one bound.
+  says what to do about it. On macOS 27.3 a terminal not already in Accessibility
+  takes the grant under System & App Protection Override, as the slice-2 section
+  says: the fixture app at **At Any Time**, or Bypass System Protections for the
+  sitting. macOS's own control indicator may appear; it is not the badge. Write
+  down which pane the grant came from.
+* `cx.py` from the slice-2 section drives everything below and takes
+  `select_target` like any other action. Every `select_target` here names
+  `"mode":"visual"`: one without a mode is `invalid_argument` and binds nothing.
+  Keep ONE sidecar for a whole step: a target is per process, and a second run of
+  the script binds nothing the first one bound.
 
 ## 1. The handshake says what this build can do (10 seconds, fails fastest)
 
 ```sh
 CX=/Users/sujshe/projects/compux/native/compux/target/release/compux
-printf '{"type":"request","request_id":"r1","action":"hello","protocol_version":11,"deadline_ms":10000}\n' \
+printf '{"type":"request","request_id":"r1","action":"hello","protocol_version":13,"deadline_ms":10000}\n' \
   | COMPUX_DISCLAIMED=1 "$CX" | python3 -m json.tool
 ```
 
-It must say `"protocol_version": 11`, and its `capabilities` must carry
-`"targets": true`, `"capture_methods": ["display", "window"]` and
-**`"indicator": "present"`**. `"missing"` means the badge is not beside the binary
-and every step below will refuse `control_surface_unavailable`; fix that before
-going on. `actions` must list `select_target` and `release_target`.
+It must say `"protocol_version": 13`, and its `capabilities` must carry
+`"targets": true`, a `"target_modes"` that names `"visual"`, `"capture_methods":
+["display", "window"]` and **`"indicator": "present"`**. `"missing"` means the
+badge is not beside the binary and every step below will refuse
+`control_surface_unavailable`; fix that before going on. `actions` must list
+`select_target` and `release_target`.
 
 ## 2. A window binds, and its first frame arrives
 
@@ -1676,15 +1704,18 @@ COMPUX_DISCLAIMED=1 python3 /tmp/cx.py "$CX"
 # at the prompt, one line at a time:
 {"action":"windows"}
 #   ... read the fixture app's `id` out of that list, then:
-{"action":"select_target","window_id":<id>}
+{"action":"select_target","window_id":<id>,"mode":"visual"}
 ```
 
 What to look at, in order:
 
-* the reply carries `target_id: "t1"`, the app and title you expect, `methods`,
-  and an `ax_binding`. **`"bound"` is what you want**: `ambiguous` means the
-  fixture has two windows that look alike (close one), `unavailable` means its
-  accessibility window could not be matched (note it — step 5 depends on it);
+* the reply carries `target_id: "t1"`, `"target_mode": "visual"`, the app and
+  title you expect, `"identity": null` (the fixture is built here, and a local
+  build's signature, ad hoc or none, proves nothing: PROTOCOL.md §10.1),
+  `methods`, and an `ax_binding`. **`"bound"` is what you want**: `ambiguous`
+  means two of the fixture's accessibility windows named its window id (note it),
+  `unavailable` means none did, or its id could not be read (note it — step 5
+  depends on it);
 * it carries a picture — `width`, `height`, `observation_id` — and those
   dimensions are the WINDOW's, not the display's. Decode the image and confirm it
   is the fixture window and nothing around it;
@@ -1774,14 +1805,21 @@ raised, lowered or activated, and the pointer must not have moved.
 ```
 
 Now **drag the fixture window** a few hundred points, and then send a click at a
-coordinate you read in that image:
+coordinate you read in that image, naming that image:
 
 ```
-{"action":"left_click","target_id":"t1","x":<x>,"y":<y>,"check":"image"}
+{"action":"left_click","target_id":"t1","x":<x>,"y":<y>,"observation_id":"<the observation_id that screenshot answered>","check":"image"}
 ```
+
+Name it: a click that names no image makes `cx.py` take a fresh screenshot of the
+moved window first, and a click aimed in that one rightly lands, which would read
+as the bug described below. Send it within 30 seconds of the screenshot: past that
+the image has expired and the click is `expired_observation`, which proves nothing
+here.
 
 It must be refused **`stale_observation`** with the detail `geometry_changed`, and
-nothing may be clicked. Take a fresh screenshot and click again: it must land.
+nothing may be clicked. Send the same click without its `observation_id`: `cx.py`
+takes a fresh screenshot first, and the click must land.
 
 This is the step that proves the mapping is built from the window server's bounds
 rather than from the frame's own content rectangle. That rectangle is
@@ -1843,7 +1881,7 @@ ps -o rss= -p $(pgrep -f 'release/compux' | head -1)
 Then, in ONE `cx.py` session, twenty times:
 
 ```
-{"action":"select_target","window_id":<id>}
+{"action":"select_target","window_id":<id>,"mode":"visual"}
 {"action":"release_target"}
 ```
 
@@ -1906,6 +1944,9 @@ here rather than working around it.
 ---
 
 # Live check — controls by action, batched reads, an honest handshake (M86 P1)
+
+> Predates protocol 13: the versions below are the ones it ran against; `cx.py`
+> now says hello at 13, and a protocol 13 helper answers 13.
 
 **What this is for.** P1 moved the accessibility walk above the platform seam
 (`tree.rs`) and rebuilt the macOS reader under it. The walk's rules — its budgets,
@@ -2116,6 +2157,9 @@ later; the after build reads it back every 50 ms for up to 400 ms, and
 
 # Live check — controls before pixels: scopes, verbs, waits, surfaces (M86 P2)
 
+> Predates protocol 13: the versions below are the ones it ran against; `cx.py`
+> now says hello at 13, and a protocol 13 helper answers 13.
+
 **What this is for.** Protocol 12 adds scoped listings, finds, skeletons and
 drills, seven verbs on a reference that act through the accessibility API
 alone, waits on the tree, and the surfaces a receipt names. The unit tests
@@ -2270,7 +2314,7 @@ answered by a modal window: note what `dispatch` says). Press Cancel by hand.
 The unit tests prove what a binding does to `focused`, `menu` and `dialog` on a
 recording platform; the macOS reader's half (an element's `AXWindow` against the
 bound window, for the focus and for a menu of the application's) has never run. Bind the fixture window (`windows`, then
-`select_target` with its id, `T` below), and send each with `"target_id":"T"`:
+`select_target` with its id and `"mode":"visual"`, `T` below), and send each with `"target_id":"T"`:
 
 * With the caret in the fixture's text field,
   `{"action":"elements","scope":"focused","target_id":"T"}` lists the field.
@@ -2392,6 +2436,9 @@ against both builds (with `"protocol_version": 12` for the P2 one):
   runs the same verbs through AT-SPI.
 
 # Live check — controls on Linux through AT-SPI (M86 L1)
+
+> Predates protocol 13: the versions below are the ones it ran against; `cx.py`
+> now says hello at 13, and a protocol 13 helper answers 13.
 
 **What this is for.** The Linux build now lists controls with normalised roles
 and verbs, acts on them through AT-SPI (`press`, `set_value`, `type` by
@@ -2634,6 +2681,9 @@ arrives; a stopwatch is enough):
   cannot name the application until the window list arrives in a later stage.
 
 # Live check — Linux pixels on x11rb and the GNOME portal (M86 L2)
+
+> Predates protocol 13: the versions below are the ones it ran against; `cx.py`
+> now says hello at 13, and a protocol 13 helper answers 13.
 
 **What this is for.** The Linux build no longer captures, clicks, types or pastes
 through xcap, enigo and arboard. On X11 it speaks to the X server itself (x11rb):
@@ -3084,9 +3134,9 @@ Each with the window still bound, in the session:
   window was closed after it was bound. The badge hides.
 * **Start the fixture again**, then `{"action":"screenshot"}` once more: still
   `target_unavailable`. The new window is another window even if it got the same
-  X id, and only a new `select_target` binds it. The containers prove the case of
-  the same id given to a new window of the same process. GNOME cannot be made to
-  reuse an id on demand.
+  X id, and only a new `select_target`, with `"mode":"visual"`, binds it. The
+  containers prove the case of the same id given to a new window of the same
+  process. GNOME cannot be made to reuse an id on demand.
 
 ## C7. What C cannot prove
 
@@ -3117,6 +3167,9 @@ Each with the window still bound, in the session:
   or right. The containers prove it on a display with no window manager.
 
 # Live check — computer history on Linux (M97 stage 4)
+
+> Predates protocol 13: the versions below are the ones it ran against, and a
+> protocol 13 helper answers 13.
 
 **What this is for.** The Linux build now answers `observe_start`. It records the
 active application on its list through the accessibility bus: its windows, the
@@ -3275,3 +3328,190 @@ sitting reaches the server or this computer's own summarizer.
   application there is counted, never read (step 3's editor, if it is a GTK 4 one,
   says its fields' counts only). A GTK 4.20 desktop reads them.
 
+---
+
+# Live check — one window, bound semantic (M119, protocol 13)
+
+A semantic binding promises things about somebody else's window that no unit test
+can keep: that `select_target` finds the one accessibility window of a real
+application that is the window bound, that nothing of the window is ever captured,
+and that a withdrawn Accessibility grant is said as such rather than read as a
+window that closed. The seams are proved without a screen (`target.rs`, `main.rs`,
+`wire.rs`); this is the half that needs a person.
+
+Expected outcome in one line: a window bound `"mode":"semantic"` is listed by its
+controls with no points, refuses everything that needs a picture or the pointer,
+captures nothing at any step, and says `ax_binding_unavailable` while the grant is
+withdrawn and works again under the same `target_id` once it is back.
+
+> **Step 4 ACTS ON A REAL APPLICATION** through the accessibility API (a press).
+> Nothing here moves the pointer, types, or starts a capture, but nothing here may
+> be run by an agent either. Run it yourself, at the machine, with nothing
+> confidential on screen.
+
+## 0. Preconditions
+
+* **Build both halves**, as the bound-window check above says: the helper with
+  `cargo build --release`, and `compux-indicator` beside it (`hello` says
+  `"indicator": "present"`).
+* **Accessibility on the launching terminal**, with `COMPUX_DISCLAIMED=1` as in
+  every section. Step 5 takes it away and gives it back. On macOS 27.3 a terminal
+  not already in Accessibility takes it under System & App Protection Override, as
+  the slice-2 section says: every application step 2 names at **At Any Time**
+  (never Ask First), or Bypass System Protections for the sitting. macOS's own
+  control indicator may appear; it is neither the screen-recording indicator step 2
+  watches for nor the badge. Write down which pane the grant came from: whether the
+  window match behaves the same under the Override is part of what this check
+  records.
+* **Screen Recording off for the launching terminal**, for the whole check. A
+  semantic binding names its window by the window id its accessibility window gives
+  (`_AXUIElementGetWindow`, a private macOS function), never by a title, so it needs
+  Accessibility alone. If the terminal holds Screen Recording, turn it off first and
+  write down that it did, to give it back after step 6. `{"action":"probe"}` must then
+  say `"screen_capture": false` and `"input_control": true`.
+* **The fixture application** (`scripts/build_fixture_app.sh`, as in the slice-4
+  section), running with `--state-file /tmp/fixture.json`, for step 4.
+* `cx.py` from the slice-2 section. Every `select_target` must now name `"mode"`:
+  one without it is `invalid_argument` and binds nothing. Keep ONE sidecar for the
+  whole check.
+
+## 1. The handshake (10 seconds, fails fastest)
+
+The first line must say `"protocol_version": 13`, and `capabilities` must carry
+`"target_modes": ["semantic", "visual"]` and `"indicator": "present"`. A
+`"target_modes": ["visual"]` says this macOS no longer has `_AXUIElementGetWindow`:
+stop, write down the macOS version, and send
+`{"action":"select_target","window_id":1,"mode":"semantic"}`, which must be refused
+`semantic_binding_unavailable` with a detail that names the function.
+
+## 2. The window match, on real applications (no input)
+
+For each application below that this Mac has, bring one of its windows forward and
+run, on the same sidecar:
+
+```sh
+COMPUX_DISCLAIMED=1 python3 /tmp/cx.py "$CX"
+{"action":"windows","mode":"semantic"}
+#   ... read the window's `id`, then:
+{"action":"select_target","window_id":<id>,"mode":"semantic"}
+{"action":"elements","target_id":"<the target_id it answered>"}
+{"action":"release_target"}
+```
+
+The applications: the fixture app, TextEdit with a saved document, Finder, Safari
+or Chrome, System Settings, an Electron application (VS Code or Slack), and two
+windows of one application with the same title (two untitled TextEdit documents).
+Without Screen Recording a row of another application's window has an empty
+`title`: tell the windows apart by `app` and by which one is `"focused": true`
+(the one in front).
+
+For each, write down one row: the application, and what the selection answered.
+
+* **Bound** is `"target_mode": "semantic"`, `"methods": ["ax"]`,
+  `"ax_binding": "bound"`, no `observation_id` and no `data`; the badge comes up on
+  the window. Its `elements` rows carry no `x`, `y` or `bounds`, and every control
+  you can see is listed.
+* **Refused** is `ax_binding_unavailable`, nothing bound and no badge. Copy its
+  `detail` into the row: it says why, whether no accessibility window matched,
+  several did, one named no window, or the application listed none or did not
+  answer.
+
+The `windows` listing itself has no `region` on any row and no `observation_id`.
+At no point in this step, or any later one, may macOS show its screen-recording
+indicator in the menu bar or ask for Screen Recording. If it does, stop: a
+semantic binding captured something, and that is the defect this check exists to
+find.
+
+## 2b. Two windows at one frame, told apart (no input)
+
+Open two Finder windows, one on Documents and one on Downloads, and give them one
+frame: Window, Move & Resize, Fill on each (or drag both to the same place at the
+same size). Click the Documents window, so it is in front.
+
+```sh
+{"action":"windows","mode":"semantic"}
+#   ... two Finder rows, their `title` empty; the Documents window is the
+#   one with "focused": true. Read both ids, then:
+{"action":"select_target","window_id":<the focused one's id>,"mode":"semantic"}
+{"action":"elements","target_id":"<its target_id>"}
+{"action":"select_target","window_id":<the other one's id>,"mode":"semantic"}
+{"action":"elements","target_id":"<its target_id>"}
+{"action":"release_target"}
+```
+
+Both selections are **Bound** (`"ax_binding": "bound"`), neither `ambiguous`, and
+the badge comes up over the window each one names. The first listing names what is
+in Documents and nothing of Downloads; the second the other way round. A listing
+that shows the other folder's files is the defect this step exists to find: write
+down both listings. As in step 2, no screen-recording indicator and no prompt for
+Screen Recording at any point: this session captures nothing.
+
+## 3. Nothing needs a picture (no input)
+
+Bind the fixture app's window semantic again, then:
+
+```sh
+{"action":"screenshot","target_id":"<its target_id>"}
+{"action":"left_click","target_id":"<its target_id>","element_ref":"e1"}
+{"action":"key","target_id":"<its target_id>","chord":"cmd+s"}
+```
+
+Each is refused `visual_binding_required` with a detail that says to work by
+control or select the window again with mode visual. The click and the key carry a
+receipt that says `"dispatch": "not_sent"` and `"target_mode": "semantic"`; the
+screenshot, which sends nothing, carries none. The pointer does not move and
+nothing is typed.
+
+## 4. A press, by name (ACTS ON THE FIXTURE)
+
+```sh
+{"action":"press","target_id":"<its target_id>","element_ref":"<the fixture button's reference>"}
+```
+
+`/tmp/fixture.json` records the press. The receipt says `"input_method": "ax"`
+and `"target_mode": "semantic"`, and the pointer did not move.
+
+## 5. The grant withdrawn, and given back (no input)
+
+With the fixture window still bound, switch off the grant the launching terminal
+holds (step 0): its row in Privacy & Security, Accessibility, or, under System &
+App Protection Override, the fixture app's row or Bypass System Protections. Then,
+on the same sidecar:
+
+```sh
+{"action":"elements","target_id":"<its target_id>"}
+```
+
+It must be refused **`ax_binding_unavailable`**, never `target_unavailable`: the
+window did not close. The detail says the accessibility window "refused to
+answer" or "did not answer in time" and names the Accessibility grant. Write down
+which, and whether it came at once or after a wait.
+
+Switch that grant back on and send the same line. The same `target_id` must work
+again, because every request proves the binding afresh. If it still refuses until
+the helper is restarted, write that down: whether a grant given back reaches a
+running helper is part of what this step records.
+
+## 6. A hung application, a minimized window, a closed one (no input)
+
+* `kill -STOP <the fixture's pid>`, then `{"action":"elements","target_id":"<its target_id>"}`:
+  `ax_binding_unavailable`, "did not answer in time". `kill -CONT` it and send the
+  line again: it works under the same `target_id`.
+* Minimize the fixture window: `target_minimized`. Bring it back: it works again.
+* Close the fixture window: `target_unavailable`, whatever the detail says. A
+  window whose accessibility element names nothing says it "was closed", one the
+  window server no longer lists says it "is gone", and a fixture that quit with
+  its window says it is "no longer running": which one comes first depends on how
+  the application closes it. Write down which, never `ax_binding_unavailable`.
+  Only a new `select_target` binds again.
+
+Give the terminal Screen Recording back now if step 0 took it away.
+
+## 7. What this check still cannot prove
+
+* **Every application.** Step 2 is a sample. An application whose accessibility
+  windows answer no window id refuses to bind, and only a row in step 2 finds it.
+* **A later macOS.** `_AXUIElementGetWindow` is private, and an update can remove
+  it. Step 1 finds out: the helper then binds nothing semantic, and says so.
+* **An application that hangs for longer than the accessibility timeout and then
+  answers late.** Step 6 resumes it at once.

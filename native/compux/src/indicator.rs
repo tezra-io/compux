@@ -712,8 +712,9 @@ impl Drop for Supervisor {
 /// A badge a test writes down: it records every state line, answers presses on
 /// demand, and counts its own starts and stops.
 #[cfg(test)]
-#[derive(Default)]
 pub struct Scripted {
+    /// The `Arc` the test holds, as each child it spawns refers back to it.
+    me: std::sync::Weak<Scripted>,
     lines: Mutex<Vec<String>>,
     stops: Mutex<usize>,
     running: Mutex<bool>,
@@ -726,10 +727,19 @@ pub struct Scripted {
 
 #[cfg(test)]
 impl Scripted {
+    /// The only way one is made: its children reach it through `me`, which only
+    /// `Arc::new_cyclic` can fill.
     pub fn new() -> Arc<Scripted> {
-        Arc::new(Scripted {
+        Arc::new_cyclic(|me| Scripted {
+            me: me.clone(),
+            lines: Mutex::new(Vec::new()),
+            stops: Mutex::new(0),
+            running: Mutex::new(false),
             present: Mutex::new(true),
-            ..Scripted::default()
+            spawns: Mutex::new(0),
+            refuse: Mutex::new(None),
+            writes_fail: Mutex::new(false),
+            buttons: Mutex::new(None),
         })
     }
 
@@ -809,7 +819,7 @@ impl Launcher for Scripted {
         *self.buttons.lock().unwrap() = Some(buttons);
 
         Ok(Arc::new(ScriptedChild {
-            owner: self as *const Scripted as usize,
+            owner: self.me.clone(),
             pid: SCRIPTED_CHILD_PID,
         }))
     }
@@ -820,22 +830,15 @@ impl Launcher for Scripted {
 #[cfg(test)]
 pub const SCRIPTED_CHILD_PID: i32 = 4242;
 
-/// The scripted child writes into the launcher that made it. It holds the address
-/// rather than an `Arc` because a `Scripted` outlives every child a test gives it
-/// and a cycle would leak both.
+/// The scripted child writes into the launcher that made it, through a `Weak`: an
+/// `Arc` would make a cycle that leaks both, and a test may let its launcher go
+/// before a child it spawned, as one whose bound target is dropped last does. A
+/// child whose launcher is gone is a badge no one watches: it takes no line, and
+/// stopping it tells no one.
 #[cfg(test)]
 struct ScriptedChild {
-    owner: usize,
+    owner: std::sync::Weak<Scripted>,
     pid: i32,
-}
-
-#[cfg(test)]
-impl ScriptedChild {
-    /// SAFETY: a test keeps its `Arc<Scripted>` alive for the whole test, which is
-    /// the invariant the raw address rides on.
-    fn owner(&self) -> &Scripted {
-        unsafe { &*(self.owner as *const Scripted) }
-    }
 }
 
 #[cfg(test)]
@@ -845,7 +848,9 @@ impl Child for ScriptedChild {
     }
 
     fn write_line(&self, line: &str) -> Result<(), String> {
-        let owner = self.owner();
+        let Some(owner) = self.owner.upgrade() else {
+            return Err("the indicator is not running".to_string());
+        };
         if !owner.running() || *owner.writes_fail.lock().unwrap() {
             return Err("the indicator is not running".to_string());
         }
@@ -854,9 +859,10 @@ impl Child for ScriptedChild {
     }
 
     fn stop(&self) {
-        let owner = self.owner();
-        *owner.stops.lock().unwrap() += 1;
-        *owner.running.lock().unwrap() = false;
+        if let Some(owner) = self.owner.upgrade() {
+            *owner.stops.lock().unwrap() += 1;
+            *owner.running.lock().unwrap() = false;
+        }
     }
 }
 
@@ -907,6 +913,18 @@ mod tests {
     impl Buttons for Silent {
         fn pressed(&self, _pressed: Pressed) {}
         fn ended(&self) {}
+    }
+
+    // A test whose bound target is dropped after its launcher stops the target's
+    // badge once the launcher is gone. That must reach nothing that was freed.
+    #[test]
+    fn a_scripted_badge_whose_launcher_was_let_go_takes_no_line_and_stops_quietly() {
+        let scripted = Scripted::new();
+        let child = scripted.spawn(Arc::new(Silent)).expect("it starts");
+        drop(scripted);
+
+        assert!(child.write_line("{}").is_err());
+        child.stop();
     }
 
     // The badge draws on the display this process connects to, with its
