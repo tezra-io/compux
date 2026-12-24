@@ -126,7 +126,15 @@ defmodule Compux.Protocol do
   # gain `surfaces`, and every refusal either platform can answer is named now, so
   # Linux adds a backend and no second break. A `role` that changed its vocabulary
   # is not additive, so the version bumps and the handshake refuses the pairing.
-  @protocol_version 12
+  #
+  # v13 (M119, PROTOCOL.md §10): which application owns a window, by what its
+  # process's code signature proves rather than by the name it shows. Every
+  # `windows` row and every `select_target` reply carries `identity` — the bundle
+  # id, the signing team and whether Apple signed it, or null where nothing proved
+  # one — read from the bound process itself at selection. A policy on that field
+  # cannot be kept against a helper that never sends it, so the version bumps and
+  # the handshake refuses the pairing. `identity/1` reads it.
+  @protocol_version 13
 
   # The systems whose helper of this release answers `observe_start` with a
   # recorder (computer history's capture mode): macOS through its Accessibility
@@ -271,7 +279,7 @@ defmodule Compux.Protocol do
   def surface_kinds, do: @surface_kinds
 
   @doc """
-  Every `error` code protocol 12 answers, including the ones only the Linux build
+  Every `error` code protocol 13 answers, including the ones only the Linux build
   answers at first, so a caller can hold a sentence for each before it meets one.
   """
   @spec refusals() :: [String.t()]
@@ -283,6 +291,43 @@ defmodule Compux.Protocol do
   """
   @spec read_only?(String.t()) :: boolean()
   def read_only?(action) when is_binary(action), do: action in @read_only
+
+  @typedoc """
+  What a window's process's code signature proves (v13, PROTOCOL.md §10): exactly
+  `"bundle_id"` and `"team_id"`, each a string or `nil`, and `"apple"`, a boolean.
+  """
+  @type identity :: %{required(String.t()) => String.t() | boolean() | nil}
+
+  @doc """
+  The `identity` of a `windows` row or a `select_target` reply (v13): `{:ok,
+  identity}`, or `{:ok, nil}` where the helper proved none (on X11, always). A
+  policy treats `nil` as unknown, never as a match. Any other shape, or a reply
+  without the field, is `{:error, reason}`: nothing is read in part.
+  """
+  @spec identity(map()) :: {:ok, identity() | nil} | {:error, String.t()}
+  def identity(%{"identity" => nil}), do: {:ok, nil}
+
+  def identity(%{
+        "identity" =>
+          %{"bundle_id" => bundle_id, "team_id" => team_id, "apple" => apple} = identity
+      })
+      when map_size(identity) == 3 and is_boolean(apple) do
+    if identifier?(bundle_id) and identifier?(team_id),
+      do: {:ok, identity},
+      else: {:error, "identity is not one protocol 13 sends: #{inspect(identity)}"}
+  end
+
+  def identity(%{"identity" => other}),
+    do: {:error, "identity is not one protocol 13 sends: #{inspect(other)}"}
+
+  def identity(reply) when is_map(reply),
+    do: {:error, "the reply carries no identity: it came from a helper before protocol 13"}
+
+  # Printable ASCII, 1 to 255 bytes: the helper sends null rather than an id outside
+  # that, so one arriving here is a helper this library does not speak to.
+  defp identifier?(nil), do: true
+  defp identifier?(id) when is_binary(id), do: id =~ ~r/\A[!-~]{1,255}\z/
+  defp identifier?(_other), do: false
 
   @doc """
   Validate + canonicalize an action params map (string keys) into a sidecar

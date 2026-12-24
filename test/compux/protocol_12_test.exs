@@ -23,11 +23,7 @@ defmodule Compux.Protocol12Test do
     Protocol.validate(Map.merge(%{"action" => "wait_for", "until" => until}, extra))
   end
 
-  describe "the version and the verbs" do
-    test "this library speaks protocol 12" do
-      assert Protocol.protocol_version() == 12
-    end
-
+  describe "the verbs" do
     test "the verbs on a reference are model actions that act on the machine" do
       for action <- @verbs do
         assert action in Protocol.actions(), action

@@ -33,7 +33,8 @@
 #     that dropped a refusal's receipt would otherwise look like a success;
 #   * TARGETS (protocol 11): `select_target` answers a `target_id` with the shape
 #     the helper answers — methods, an `ax_binding`, and a first observation of the
-#     window — and an action naming a `target_id` nobody minted is refused
+#     window, and since protocol 13 the `identity` its process's signature
+#     proves — and an action naming a `target_id` nobody minted is refused
 #     `target_unavailable` with the `not_sent` receipt, so a consumer that stopped
 #     checking would be caught. The `indicator` action emits the `session_event`
 #     the ownership badge produces, carrying the authority the gate minted when it
@@ -63,7 +64,7 @@
 # write to a pipe would hang the reader).
 #
 # Request actions:
-#   hello         -> the identity handshake (protocol 12, a boot generation)
+#   hello         -> the identity handshake (protocol 13, a boot generation)
 #   screenshot    -> a 100x50 image that mints an observation and names it
 #   elements      -> two controls (`e1`, `e2`) in a fresh observation, as the helper
 #                    lists them
@@ -72,7 +73,8 @@
 #   press, set_value, focus, select, toggle, expand, collapse, scroll_to
 #                 -> addressed by element_ref inside an observation
 #   wait_for      -> a condition that never held (`met: false`)
-#   select_target -> bind a window: a target_id, its methods, a first observation
+#   select_target -> bind a window: a target_id, its identity, its methods, a first
+#                    observation
 #   release_target-> let the bound window go (ok whether or not one was bound)
 #   indicator     -> the ownership indicator's own Pause, as a session_event that
 #                    carries the NEW authority the gate minted when it installed it
@@ -108,7 +110,7 @@ use strict;
 use warnings;
 $| = 1;
 
-my $PROTOCOL     = defined $ENV{FAKE_PROTOCOL_VERSION}   ? $ENV{FAKE_PROTOCOL_VERSION}   : 12;
+my $PROTOCOL     = defined $ENV{FAKE_PROTOCOL_VERSION}   ? $ENV{FAKE_PROTOCOL_VERSION}   : 13;
 my $BOOT         = defined $ENV{FAKE_SIDECAR_GENERATION} ? $ENV{FAKE_SIDECAR_GENERATION} : 'boot-test';
 my $CONTROL_MODE = defined $ENV{FAKE_CONTROL_MODE}       ? $ENV{FAKE_CONTROL_MODE}       : 'ack';
 
@@ -403,6 +405,7 @@ sub request {
         $OBSERVED{$obs} = 1;
         ok_response($id,
             qq("target_id":"$TARGET","app":"FixtureApp","title":"Untitled",)
+            . qq("identity":{"bundle_id":"com.example.fixture","team_id":"A1B2C3D4E5","apple":false},)
             . qq("methods":["foreground_hid","ax"],"ax_binding":"bound",)
             . qq("target_generation":$TARGET_COUNTER,)
             . qq("mime":"image/png","width":$SENT_W,"height":$SENT_H,"data":"AAA",)

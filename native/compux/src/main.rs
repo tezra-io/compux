@@ -106,6 +106,10 @@ mod control;
 /// what — behind a trait, so every rule a bound target lives by is a pure function.
 mod window_server;
 
+/// Which application owns a window (protocol 13): what its process's code
+/// signature proves, read per request behind a trait and bounded above it.
+mod app_identity;
+
 /// One window's frames: the `WindowFrames` seam, the after-action fence, the memory
 /// budget, and the ScreenCaptureKit stream that really produces them.
 mod window_frames;
@@ -216,7 +220,14 @@ mod badge_area;
 /// `wait_for` and a check's `until` wait on the tree and never send input; every
 /// receipt of input that went out names the dialogs, alerts, menus and popups open
 /// after it. See `PROTOCOL.md`, `mod roles` and `mod semantic`.
-const PROTOCOL_VERSION: u32 = 12;
+///
+/// v13 (M119): which application owns a window. Every `windows` row, and a
+/// `select_target` reply, carries `identity`: the bundle id, signing team and
+/// whether Apple signed it, as the owning process's code signature proves them
+/// (validated by pid, never read from a title or a display name), or null where
+/// nothing proved one. A selection reads it again from the process it bound. See
+/// `PROTOCOL.md` §10 and `mod app_identity`.
+const PROTOCOL_VERSION: u32 = 13;
 
 /// The capture-stall self-reap (EX_TEMPFAIL), and NOTHING else.
 ///
@@ -490,6 +501,9 @@ struct Worker {
     /// The window server, shared with the indicator's watch thread — which is why
     /// this one is an `Arc` where the others are `Rc`.
     windows: Arc<dyn window_server::Windows>,
+    /// What proves which application owns a window: read for every `windows` row,
+    /// and again for the window a selection binds.
+    identities: app_identity::Reader,
     /// What starts the ownership badge. Read for `hello` (is it in the bundle at
     /// all) and used at every selection.
     launcher: Arc<dyn indicator::Launcher>,
@@ -553,6 +567,18 @@ fn windows_of(_pixels: &Pixels) -> Arc<dyn window_server::Windows> {
     Arc::new(window_server::Real::new())
 }
 
+/// What proves which application owns a window: its process's code signature.
+#[cfg(target_os = "macos")]
+fn signatures_of() -> Arc<dyn app_identity::Signatures> {
+    Arc::new(app_identity::Real)
+}
+
+/// Nothing an X11 window manager holds proves it (PROTOCOL.md §10).
+#[cfg(not(target_os = "macos"))]
+fn signatures_of() -> Arc<dyn app_identity::Signatures> {
+    Arc::new(app_identity::Unproven)
+}
+
 /// What starts the badge: on Linux it draws on this process's display, which may
 /// be one taken from the user manager.
 #[cfg(target_os = "linux")]
@@ -584,6 +610,7 @@ fn run_worker(
         ax: Rc::new(reader(&endpoint)),
         frames: Rc::new(Screen::of(&pixels)),
         windows: windows_of(&pixels),
+        identities: app_identity::Reader::new(signatures_of()),
         launcher: launcher_of(&endpoint),
         displays: Rc::new(RealDisplays::of(&pixels)),
         target: None,
@@ -2216,6 +2243,7 @@ fn select_target(
         target::Selecting {
             windows: &worker.windows,
             ax: &worker.ax,
+            identities: &worker.identities,
             launcher: &worker.launcher,
             emitter,
             stream: new_window_stream(gate, &worker.pixels),
@@ -5168,6 +5196,7 @@ fn windows(req: &Value, gate: &Gate, worker: &mut Worker) -> Result<Value, Failu
     let full = Region::full(&geom);
     let mut listed = window_entries(&geom, &full, listed_windows(worker)?)?;
     listed.truncate(MAX_WINDOWS);
+    let listed = with_identities(listed, &worker.identities);
 
     let mut payload = json!({ "ok": true, "windows": listed });
     let observation = worker.observations.mint(observation::Minting {
@@ -5193,6 +5222,8 @@ fn windows(req: &Value, gate: &Gate, worker: &mut Worker) -> Result<Value, Failu
 /// (`kCGWindowBounds` on macOS, root pixels on X11 — the unit `Geometry` uses).
 struct Listed {
     id: u32,
+    /// The process that owns it, where the platform names one.
+    pid: Option<i32>,
     app: String,
     title: String,
     focused: bool,
@@ -5210,6 +5241,7 @@ fn listed_windows(_worker: &Worker) -> Result<Vec<Listed>, String> {
         .filter_map(|window| {
             Some(Listed {
                 id: window.id().unwrap_or_default(),
+                pid: window.pid().ok().map(|pid| pid as i32),
                 app: window.app_name().unwrap_or_default(),
                 title: window.title().unwrap_or_default(),
                 focused: window.is_focused().unwrap_or(false),
@@ -5234,6 +5266,7 @@ fn listed_windows(worker: &Worker) -> Result<Vec<Listed>, String> {
         .into_iter()
         .map(|window| Listed {
             id: window.id,
+            pid: window.pid,
             app: window.app,
             title: window.title,
             focused: window.focused,
@@ -5248,11 +5281,33 @@ fn listed_windows(worker: &Worker) -> Result<Vec<Listed>, String> {
         .collect())
 }
 
+/// One `windows` row, and the process whose identity it reports.
+struct Row {
+    pid: Option<i32>,
+    entry: Value,
+}
+
+/// The rows as the wire lists them, each with the identity of the process that
+/// owns its window (PROTOCOL.md §10): each process read once, and `null` for a
+/// window that names no process or whose process proved nothing.
+fn with_identities(rows: Vec<Row>, identities: &app_identity::Reader) -> Vec<Value> {
+    let proved = identities.each(rows.iter().filter_map(|row| row.pid));
+    rows.into_iter()
+        .map(|Row { pid, mut entry }| {
+            let identity = pid
+                .and_then(|pid| proved.get(&pid))
+                .and_then(Option::as_ref);
+            entry["identity"] = app_identity::wire(identity);
+            entry
+        })
+        .collect()
+}
+
 fn window_entries(
     geom: &Geometry,
     full: &Region,
     windows: Vec<Listed>,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Row>, String> {
     // Shell-layer windows (the Dock, the menu bar, floating overlays) are not
     // windows a caller can work IN — listing them invites zooming into a
     // phantom region (observed live: "Dock — region {0,0,1931,543}").
@@ -5270,18 +5325,21 @@ fn window_entries(
         }
         let (x, y, w, h) = window.bounds;
         if let Some(region) = logical_bounds_to_region(geom, full, x, y, w, h) {
-            entries.push(json!({
-                "id": window.id,
-                "app": window.app,
-                "title": window.title,
-                "focused": window.focused,
-                "region": {
-                    "x": region.x.round() as i64,
-                    "y": region.y.round() as i64,
-                    "w": region.w.round() as i64,
-                    "h": region.h.round() as i64
-                }
-            }));
+            entries.push(Row {
+                pid: window.pid,
+                entry: json!({
+                    "id": window.id,
+                    "app": window.app,
+                    "title": window.title,
+                    "focused": window.focused,
+                    "region": {
+                        "x": region.x.round() as i64,
+                        "y": region.y.round() as i64,
+                        "w": region.w.round() as i64,
+                        "h": region.h.round() as i64
+                    }
+                }),
+            });
         }
     }
     Ok(entries)
@@ -6213,6 +6271,7 @@ mod tests {
             ax,
             frames,
             windows: window_server::Recorder::new(Vec::new()),
+            identities: app_identity::Reader::new(app_identity::Scripted::new(Vec::new())),
             launcher: indicator::Scripted::new(),
             displays: ScriptedDisplays::one(),
             target: None,
@@ -6565,6 +6624,7 @@ mod tests {
             started_at: 1,
             app: "App200".to_string(),
             title: "Window 20".to_string(),
+            identity: None,
             ax_binding: target::AxBinding::Unavailable,
             ax_window: None,
             siblings: vec![20],
@@ -6659,6 +6719,46 @@ mod tests {
         );
     }
 
+    // Protocol 13: every row says which application owns its window, as that
+    // process's signature proves it, never as its name says. A process is read
+    // once however many of its windows are listed; one whose signature proves
+    // nothing, and a window that names no process, are null.
+    #[test]
+    fn every_window_row_carries_the_identity_of_the_process_that_owns_it() {
+        let signatures =
+            app_identity::Scripted::new(vec![(100, app_identity::signed("com.example.notes"))]);
+        let identities = app_identity::Reader::within(signatures.clone(), Duration::from_secs(10));
+        let row = |pid: Option<i32>, id: u32| Row {
+            pid,
+            entry: json!({ "id": id }),
+        };
+
+        let rows = with_identities(
+            vec![
+                row(Some(100), 1),
+                row(Some(200), 2),
+                row(Some(100), 3),
+                row(None, 4),
+            ],
+            &identities,
+        );
+
+        let notes =
+            json!({ "bundle_id": "com.example.notes", "team_id": "A1B2C3D4E5", "apple": false });
+        assert_eq!(
+            rows,
+            vec![
+                json!({ "id": 1, "identity": notes }),
+                json!({ "id": 2, "identity": null }),
+                json!({ "id": 3, "identity": notes }),
+                json!({ "id": 4, "identity": null }),
+            ]
+        );
+        let mut asked = signatures.asked();
+        asked.sort_unstable();
+        assert_eq!(asked, vec![100, 200]);
+    }
+
     // --- M28 B1/B2/B3: overlay placement ------------------------------------
 
     fn blank(w: u32, h: u32) -> image::RgbaImage {
@@ -6741,6 +6841,19 @@ mod tests {
             v["capabilities"]["observations"],
             json!({ "max": observation::MAX_OBSERVATIONS, "ttl_ms": observation::TTL_MS })
         );
+    }
+
+    // The handshake refuses a pairing whose two numbers differ, so the helper and the
+    // library of one release state the same one.
+    #[test]
+    fn the_protocol_version_is_the_librarys() {
+        let source = include_str!("../../../lib/compux/protocol.ex");
+        let stated = source
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("@protocol_version "))
+            .expect("@protocol_version in protocol.ex");
+
+        assert_eq!(stated.parse::<u32>(), Ok(PROTOCOL_VERSION));
     }
 
     fn advertised(hello: &Value) -> Vec<&str> {

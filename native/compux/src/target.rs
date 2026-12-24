@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::app_identity::{self, AppIdentity};
 use crate::gate::{Clock, Gate, Phase};
 use crate::geometry::{Geometry, MonitorFacts};
 use crate::indicator;
@@ -110,6 +111,9 @@ pub struct Target {
     pub started_at: u64,
     pub app: String,
     pub title: String,
+    /// What the bound process's code signature proves (protocol 13), read once
+    /// the binding held the window; `None` where it proved nothing.
+    pub identity: Option<AppIdentity>,
     pub ax_binding: AxBinding,
     /// The bound `AXWindow`, when exactly one of the application's matched. The
     /// root an `elements` walk starts from, and the reason `ax` is offered.
@@ -396,6 +400,7 @@ pub fn as_failure(error: FrameError) -> Failure {
 pub struct Selecting<'a> {
     pub windows: &'a Arc<dyn Windows>,
     pub ax: &'a Rc<dyn crate::ax::Ax>,
+    pub identities: &'a app_identity::Reader,
     pub launcher: &'a Arc<dyn indicator::Launcher>,
     pub emitter: &'a crate::capture::Emitter,
     /// A fresh stream for this binding. Given rather than made here so a test can
@@ -421,9 +426,10 @@ pub struct Selected {
 ///
 /// Order matters, and it is the order in which a failure costs least: the window
 /// first (a window that is not there binds nothing), then the stream (a capture
-/// that will not start is a target that can never be looked at), then the badge (no
-/// badge, no working in somebody's window), and the accessibility window last,
-/// because it is the one part a target is still useful without.
+/// that will not start is a target that can never be looked at), then the identity
+/// of the process the binding holds (one that quit meanwhile binds nothing), then
+/// the badge (no badge, no working in somebody's window), and the accessibility
+/// window last, because it is the one part a target is still useful without.
 pub fn select(
     window_id: u32,
     generation: u64,
@@ -481,6 +487,15 @@ pub fn select(
     let first = first_frame(&frames, gate)?;
     let geometry = transform(&first, &window.bounds)?;
 
+    // The binding holds the window now, and its process by its start time: the
+    // identity is read from that process here, never taken from the listing.
+    let identity = selecting.identities.one(window.pid);
+    same_process(
+        started_at,
+        selecting.ax.process_started_at(window.pid),
+        &window,
+    )?;
+
     let (ax_binding, ax_window) = bind_accessibility(selecting.ax, &window);
 
     let indicator = indicator::Supervisor::start(
@@ -505,6 +520,7 @@ pub fn select(
         started_at,
         app: window.app.clone(),
         title: window.title.clone(),
+        identity,
         ax_binding,
         ax_window,
         siblings: window_server::ids_of(&listed, window.pid),
@@ -545,6 +561,24 @@ fn owned(window: &WindowFacts) -> Result<(), Failure> {
 #[cfg(not(target_os = "linux"))]
 fn owned(_window: &WindowFacts) -> Result<(), Failure> {
     Ok(())
+}
+
+/// Whether the process that answered for the window's pid is still the one the
+/// binding holds: `now` is its start time read after the identity, `started_at`
+/// the one read before. A pid another process took between the two would have
+/// had that process's signature read, so it binds nothing.
+fn same_process(started_at: u64, now: Option<u64>, window: &WindowFacts) -> Result<(), Failure> {
+    if now == Some(started_at) {
+        return Ok(());
+    }
+    Err(Failure::new(
+        "target_unavailable",
+        format!(
+            "the application that owned {} — {} — quit while it was being bound; take `windows` \
+             again and select a window of the one that is running",
+            window.app, window.title
+        ),
+    ))
 }
 
 /// A window's side in points, as a surface side in real pixels. Rounded up, so a
@@ -682,6 +716,7 @@ pub fn selected_payload(target: &Target) -> Value {
         "window_id": target.window_id,
         "app": target.app,
         "title": target.title,
+        "identity": app_identity::wire(target.identity.as_ref()),
         "methods": methods(target.ax_binding),
         "ax_binding": target.ax_binding.as_str(),
     })
@@ -1349,6 +1384,64 @@ mod tests {
         );
     }
 
+    // Protocol 13: a selection answers the identity of the process it bound, read
+    // from that process once the binding holds the window, never the listing's.
+    #[test]
+    fn a_selection_answers_the_identity_its_bound_process_proves() {
+        let gate = Gate::new(
+            "boot-test".to_string(),
+            Arc::new(crate::gate::SystemClock::new()),
+        );
+        let windows: Arc<dyn Windows> =
+            WindowRecorder::new(vec![window(20, 200, at(0.0, 0.0, 800.0, 600.0))]);
+        let ax: Rc<dyn crate::ax::Ax> = crate::ax::Recorder::new(200, Vec::new());
+        let launcher: Arc<dyn indicator::Launcher> = crate::indicator::Scripted::new();
+        let signatures =
+            app_identity::Scripted::new(vec![(200, app_identity::signed("com.example.notes"))]);
+        let identities =
+            app_identity::Reader::within(signatures.clone(), std::time::Duration::from_secs(10));
+        let stream = FrameRecorder::new();
+        stream.deliver_sized(1_000, Health::Live, 1600, 1200, 1600 * 4);
+
+        let selected = select(
+            20,
+            1,
+            "t1".to_string(),
+            &gate,
+            Selecting {
+                windows: &windows,
+                ax: &ax,
+                identities: &identities,
+                launcher: &launcher,
+                emitter: &crate::capture::Emitter::capturing(),
+                stream,
+                display_id: 7,
+                facts: facts(),
+            },
+        )
+        .unwrap_or_else(|refused| panic!("the window binds: {refused:?}"));
+
+        assert_eq!(
+            selected_payload(&selected.target)["identity"],
+            json!({ "bundle_id": "com.example.notes", "team_id": "A1B2C3D4E5", "apple": false })
+        );
+        assert_eq!(signatures.asked(), vec![200]);
+    }
+
+    // The identity is read after the binding took the process's start time. A
+    // process that is not that one when it has been read (it quit, and another took
+    // its pid) had the other one's signature read: nothing is bound.
+    #[test]
+    fn a_process_replaced_while_its_identity_was_read_binds_nothing() {
+        let window = window(20, 200, at(0.0, 0.0, 800.0, 600.0));
+
+        assert!(same_process(4_242, Some(4_242), &window).is_ok());
+        for now in [Some(9_999), None] {
+            let refused = same_process(4_242, now, &window).expect_err("another process");
+            assert_eq!(refused.code, "target_unavailable", "{now:?}");
+        }
+    }
+
     // A window destroyed under the watch that bound it is gone for good: the
     // window listed under its id now is another one, whatever process it names.
     #[test]
@@ -1438,6 +1531,7 @@ mod tests {
             started_at,
             app: "App200".to_string(),
             title: "Window 20".to_string(),
+            identity: None,
             ax_binding: AxBinding::Unavailable,
             ax_window: None,
             siblings: vec![20],
@@ -1696,6 +1790,9 @@ mod tests {
             Selecting {
                 windows: &unowned,
                 ax: &ax,
+                identities: &crate::app_identity::Reader::new(crate::app_identity::Scripted::new(
+                    Vec::new(),
+                )),
                 launcher: &launching,
                 emitter: &crate::capture::Emitter::capturing(),
                 stream: stream.clone(),

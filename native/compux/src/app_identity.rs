@@ -1,0 +1,564 @@
+//! Which application owns a window, as its code signature proves it (protocol 13).
+//!
+//! An application's name is its own text: any process can call itself
+//! "Calendar". What a caller can hold a policy to is what the owning process's
+//! code signature proves: the bundle id the signature seals, the team that signed
+//! it, and whether Apple signed it as its own. All three are read from the
+//! PROCESS, by its pid, and only from a signature the system validates against
+//! the code that process is running; never from a title, a name or a path.
+//!
+//! **One seam.** [`Signatures`] answers one process's identity, or none where its
+//! signature cannot be read or is not valid. The macOS implementation is the only
+//! code that touches the Security framework. X11 proves nothing: `_NET_WM_PID`
+//! and `WM_CLASS` are properties a client writes on its own window, so
+//! [`Unproven`] answers none for every process. [`Reader`] sits above the seam:
+//! each distinct process read once, all at the same time, and none waited on
+//! past its budget. It is tested against [`Scripted`].
+//!
+//! **Nothing is kept.** A pid is reused, so every request that reports an
+//! identity reads it again.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+/// How long one request waits for the identities it reports. A read checks the
+/// process's code directory on disk against what the kernel holds, a few
+/// milliseconds a process; one that has not answered in this long is stuck (a
+/// disk that does not answer), and its window is reported with no identity
+/// rather than holding the reply.
+const READ_BUDGET_MS: u64 = 500;
+
+/// The most reads running at once, across every request. A stuck read keeps its
+/// thread until the OS lets it go, so this is what keeps a process whose reads
+/// never return from costing a thread per request. A process that finds the cap
+/// reached is reported with no identity, unread.
+const MAX_RUNNING_READS: usize = 64;
+
+/// The longest bundle or team id taken, in bytes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MAX_ID_BYTES: usize = 255;
+
+/// What a valid code signature proves about the process running it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppIdentity {
+    /// The bundle identifier in the Info.plist the signature seals; `None` for
+    /// code that is no bundle (a command-line tool).
+    pub bundle_id: Option<String>,
+    /// The signing team; `None` for Apple's own code and for an ad-hoc signature.
+    pub team_id: Option<String>,
+    /// The code satisfies `anchor apple`: Apple signed it as its own, as it signs
+    /// the system's applications. A Mac App Store or Developer ID signature does
+    /// not.
+    pub apple: bool,
+}
+
+impl AppIdentity {
+    /// An identity from what a validated signature says, or `None` where an id in
+    /// it is not one an identifier can be: empty, longer than [`MAX_ID_BYTES`], or
+    /// holding anything but printable ASCII (a space, a newline, a control). The
+    /// ids are compared by a policy and read in a reply, so one is never altered
+    /// to fit, and never sent without the rest: the whole identity is then
+    /// unproved. Only a build that reads signatures (macOS) makes one.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn checked(
+        bundle_id: Option<String>,
+        team_id: Option<String>,
+        apple: bool,
+    ) -> Option<AppIdentity> {
+        let well_formed = |id: &Option<String>| id.as_deref().is_none_or(identifier);
+        (well_formed(&bundle_id) && well_formed(&team_id)).then_some(AppIdentity {
+            bundle_id,
+            team_id,
+            apple,
+        })
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn identifier(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID_BYTES && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// The wire's `identity` (PROTOCOL.md §10): all three fields, or `null` where
+/// nothing was proved.
+pub fn wire(identity: Option<&AppIdentity>) -> Value {
+    match identity {
+        Some(identity) => json!({
+            "bundle_id": identity.bundle_id,
+            "team_id": identity.team_id,
+            "apple": identity.apple,
+        }),
+        None => Value::Null,
+    }
+}
+
+/// The OS's word on a process's code signature.
+///
+/// `Send + Sync` because each read runs on a thread of its own, so a stuck one
+/// holds nobody else up.
+pub trait Signatures: Send + Sync {
+    /// The identity process `pid`'s signature proves, or `None` where it cannot
+    /// be read or is not valid. May block on the OS: [`Reader`] bounds it.
+    fn identity(&self, pid: i32) -> Option<AppIdentity>;
+}
+
+/// The identities one request reports, read through [`Signatures`].
+pub struct Reader {
+    signatures: Arc<dyn Signatures>,
+    budget: Duration,
+    /// Reads still running, across every request, a stuck one among them.
+    running: Arc<AtomicUsize>,
+}
+
+impl Reader {
+    pub fn new(signatures: Arc<dyn Signatures>) -> Reader {
+        Reader::within(signatures, Duration::from_millis(READ_BUDGET_MS))
+    }
+
+    /// A reader that waits at most `budget` for a request's identities.
+    pub fn within(signatures: Arc<dyn Signatures>, budget: Duration) -> Reader {
+        Reader {
+            signatures,
+            budget,
+            running: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// One process's identity: a bound window's.
+    pub fn one(&self, pid: i32) -> Option<AppIdentity> {
+        self.each([pid]).remove(&pid).flatten()
+    }
+
+    /// Each distinct process's identity, read once, all at the same time. A
+    /// process whose read has not answered within the budget, or that found
+    /// [`MAX_RUNNING_READS`] reads running, has none.
+    pub fn each(&self, pids: impl IntoIterator<Item = i32>) -> HashMap<i32, Option<AppIdentity>> {
+        let deadline = Instant::now() + self.budget;
+        let (sender, answers) = mpsc::channel();
+        let mut identities = HashMap::new();
+
+        for pid in pids {
+            if identities.insert(pid, None).is_none() {
+                self.start(pid, &sender);
+            }
+        }
+        // Every read holds a sender of its own, so the channel says when the last
+        // one has answered.
+        drop(sender);
+
+        while let Ok((pid, identity)) =
+            answers.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            identities.insert(pid, identity);
+        }
+        identities
+    }
+
+    fn start(&self, pid: i32, answers: &Sender<(i32, Option<AppIdentity>)>) {
+        if self.running.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING_READS {
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+
+        let (signatures, running, answers) = (
+            self.signatures.clone(),
+            self.running.clone(),
+            answers.clone(),
+        );
+        let spawned = thread::Builder::new()
+            .name("compux-identity".to_string())
+            .spawn(move || {
+                let identity = signatures.identity(pid);
+                running.fetch_sub(1, Ordering::SeqCst);
+                // The receiver is gone only once the request stopped waiting, and
+                // then this window was already reported with no identity.
+                let _ = answers.send((pid, identity));
+            });
+
+        if let Err(error) = spawned {
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            eprintln!("compux: identity: the read of process {pid} would not start: {error}");
+        }
+    }
+}
+
+// --- macOS --------------------------------------------------------------------
+
+/// The real signatures, through the Security framework.
+///
+/// The process's code is found by its pid (its guest of the kernel) and checked
+/// valid DYNAMICALLY: the code directory on disk is checked, Info.plist
+/// included, and its hash is compared with the one the kernel loaded the process
+/// under, so a binary replaced on disk since the process started is not valid.
+/// Every check is told to use no network: the helper makes no network request,
+/// and a revocation check that waits on one would hold the reply for seconds.
+#[cfg(target_os = "macos")]
+pub mod mac {
+    use super::{AppIdentity, Signatures};
+    use core_foundation::base::{CFType, CFTypeRef, TCFType};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::{CFString, CFStringRef};
+    use std::ptr;
+
+    type OSStatus = i32;
+
+    /// `kSecCSDefaultFlags`.
+    const DEFAULT_FLAGS: u32 = 0;
+    /// `kSecCSNoNetworkAccess`.
+    const NO_NETWORK: u32 = 1 << 29;
+    /// `kSecCSSigningInformation`: the team, beside what is always there.
+    const SIGNING_INFORMATION: u32 = 1 << 1;
+    /// `errSecCSReqFailed`: valid code that does not satisfy the requirement.
+    const REQUIREMENT_FAILED: OSStatus = -67050;
+    /// Code Apple signed as its own (the requirement language's `anchor apple`).
+    const APPLE: &str = "anchor apple";
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        static kSecGuestAttributePid: CFStringRef;
+        static kSecCodeInfoTeamIdentifier: CFStringRef;
+        static kSecCodeInfoPList: CFStringRef;
+        fn SecCodeCopyGuestWithAttributes(
+            host: CFTypeRef,
+            attributes: CFTypeRef,
+            flags: u32,
+            guest: *mut CFTypeRef,
+        ) -> OSStatus;
+        fn SecCodeCheckValidity(code: CFTypeRef, flags: u32, requirement: CFTypeRef) -> OSStatus;
+        fn SecRequirementCreateWithString(
+            text: CFStringRef,
+            flags: u32,
+            requirement: *mut CFTypeRef,
+        ) -> OSStatus;
+        fn SecCodeCopySigningInformation(
+            code: CFTypeRef,
+            flags: u32,
+            information: *mut CFTypeRef,
+        ) -> OSStatus;
+    }
+
+    pub struct Real;
+
+    impl Signatures for Real {
+        fn identity(&self, pid: i32) -> Option<AppIdentity> {
+            unsafe {
+                let code = guest(pid)?;
+                if SecCodeCheckValidity(code.as_CFTypeRef(), NO_NETWORK, ptr::null()) != 0 {
+                    return None;
+                }
+                let apple = satisfies(&code, APPLE)?;
+                let information = signing_information(&code)?;
+                AppIdentity::checked(bundle_id(&information), team_id(&information), apple)
+            }
+        }
+    }
+
+    /// The process's code, found by its pid. `None` for a pid no process has.
+    unsafe fn guest(pid: i32) -> Option<CFType> {
+        let key = CFString::wrap_under_get_rule(kSecGuestAttributePid);
+        let attributes =
+            CFDictionary::from_CFType_pairs(&[(key.as_CFType(), CFNumber::from(pid).as_CFType())]);
+        let mut code: CFTypeRef = ptr::null();
+        let status = SecCodeCopyGuestWithAttributes(
+            ptr::null(),
+            attributes.as_CFTypeRef(),
+            DEFAULT_FLAGS,
+            &mut code,
+        );
+        (status == 0 && !code.is_null()).then(|| CFType::wrap_under_create_rule(code))
+    }
+
+    /// Whether valid code satisfies a requirement; `None` where the check failed
+    /// for another reason, which proves nothing either way.
+    unsafe fn satisfies(code: &CFType, requirement: &str) -> Option<bool> {
+        let mut compiled: CFTypeRef = ptr::null();
+        let text = CFString::new(requirement);
+        if SecRequirementCreateWithString(text.as_concrete_TypeRef(), DEFAULT_FLAGS, &mut compiled)
+            != 0
+            || compiled.is_null()
+        {
+            return None;
+        }
+        let compiled = CFType::wrap_under_create_rule(compiled);
+        match SecCodeCheckValidity(code.as_CFTypeRef(), NO_NETWORK, compiled.as_CFTypeRef()) {
+            0 => Some(true),
+            REQUIREMENT_FAILED => Some(false),
+            _other => None,
+        }
+    }
+
+    unsafe fn signing_information(code: &CFType) -> Option<CFDictionary> {
+        let mut information: CFTypeRef = ptr::null();
+        let status = SecCodeCopySigningInformation(
+            code.as_CFTypeRef(),
+            SIGNING_INFORMATION,
+            &mut information,
+        );
+        (status == 0 && !information.is_null())
+            .then(|| CFType::wrap_under_create_rule(information).downcast_into::<CFDictionary>())
+            .flatten()
+    }
+
+    unsafe fn team_id(information: &CFDictionary) -> Option<String> {
+        text(
+            information,
+            &CFString::wrap_under_get_rule(kSecCodeInfoTeamIdentifier),
+        )
+    }
+
+    unsafe fn bundle_id(information: &CFDictionary) -> Option<String> {
+        let plist = value(
+            information,
+            &CFString::wrap_under_get_rule(kSecCodeInfoPList),
+        )?
+        .downcast_into::<CFDictionary>()?;
+        text(&plist, &CFString::new("CFBundleIdentifier"))
+    }
+
+    unsafe fn text(dictionary: &CFDictionary, key: &CFString) -> Option<String> {
+        value(dictionary, key)?
+            .downcast_into::<CFString>()
+            .map(|text| text.to_string())
+    }
+
+    // A dictionary's value is borrowed (Get rule): retained here, released on drop.
+    unsafe fn value(dictionary: &CFDictionary, key: &CFString) -> Option<CFType> {
+        dictionary
+            .find(key.as_CFTypeRef())
+            .map(|value| CFType::wrap_under_get_rule(*value))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // The one real process a test may read without flaking: this one. A test
+        // binary is linker-signed, ad hoc, on Apple silicon (where all code is
+        // signed): valid, no bundle, no team, and not Apple's. A pid no process
+        // has proves nothing.
+        #[cfg(target_arch = "aarch64")]
+        #[test]
+        fn this_processs_own_signature_is_read_and_no_process_has_none() {
+            let me = std::process::id() as i32;
+
+            assert_eq!(
+                Real.identity(me),
+                Some(AppIdentity {
+                    bundle_id: None,
+                    team_id: None,
+                    apple: false,
+                })
+            );
+            assert_eq!(Real.identity(-1), None);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::Real;
+
+// --- everywhere else ----------------------------------------------------------
+
+/// The signatures of a build whose window server proves no identity: X11's.
+/// `_NET_WM_PID` and `WM_CLASS` say what a client claims about itself, so an
+/// identity read from them would be the name again.
+#[cfg(not(target_os = "macos"))]
+pub struct Unproven;
+
+#[cfg(not(target_os = "macos"))]
+impl Signatures for Unproven {
+    fn identity(&self, _pid: i32) -> Option<AppIdentity> {
+        None
+    }
+}
+
+// --- the scripted signatures (tests only) -------------------------------------
+
+/// Signatures a test writes down: an answer per process, processes whose read
+/// does not return until the test lets it, and every process asked.
+#[cfg(test)]
+pub struct Scripted {
+    answers: HashMap<i32, AppIdentity>,
+    stuck: Vec<i32>,
+    released: std::sync::Mutex<bool>,
+    release: std::sync::Condvar,
+    asked: std::sync::Mutex<Vec<i32>>,
+}
+
+#[cfg(test)]
+impl Scripted {
+    /// Each listed process answers its identity; any other answers none.
+    pub fn new(answers: Vec<(i32, AppIdentity)>) -> Arc<Scripted> {
+        Scripted::stuck_on(answers, Vec::new())
+    }
+
+    /// The same, with the reads of `stuck` waiting until [`Scripted::release`].
+    pub fn stuck_on(answers: Vec<(i32, AppIdentity)>, stuck: Vec<i32>) -> Arc<Scripted> {
+        Arc::new(Scripted {
+            answers: answers.into_iter().collect(),
+            stuck,
+            released: std::sync::Mutex::new(false),
+            release: std::sync::Condvar::new(),
+            asked: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Let every stuck read return, so no test leaves a thread waiting.
+    pub fn release(&self) {
+        *self.released.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.release.notify_all();
+    }
+
+    /// The processes asked, in the order asked.
+    pub fn asked(&self) -> Vec<i32> {
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[cfg(test)]
+impl Signatures for Scripted {
+    fn identity(&self, pid: i32) -> Option<AppIdentity> {
+        self.asked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pid);
+        if self.stuck.contains(&pid) {
+            let released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+            let _released = self
+                .release
+                .wait_while(released, |released| !*released)
+                .unwrap_or_else(|e| e.into_inner());
+            return None;
+        }
+        self.answers.get(&pid).cloned()
+    }
+}
+
+/// An identity a test cares about only by its bundle id.
+#[cfg(test)]
+pub fn signed(bundle_id: &str) -> AppIdentity {
+    AppIdentity {
+        bundle_id: Some(bundle_id.to_string()),
+        team_id: Some("A1B2C3D4E5".to_string()),
+        apple: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Long enough that a read that answers at once is never cut short on a busy
+    /// machine; a test that waits it out is one about a read that never answers.
+    const ARRIVAL: Duration = Duration::from_secs(10);
+
+    /// Short, because the read it bounds never answers: the wait is the test.
+    const STUCK: Duration = Duration::from_millis(20);
+
+    // Each process once, however many of its windows are listed, and each its own
+    // answer: one with no valid signature has none.
+    #[test]
+    fn each_distinct_process_is_read_once_and_answers_its_own() {
+        let scripted = Scripted::new(vec![
+            (100, signed("com.example.notes")),
+            (200, signed("com.example.mail")),
+        ]);
+        let reader = Reader::within(scripted.clone(), ARRIVAL);
+
+        let identities = reader.each([100, 200, 100, 300, 200]);
+
+        assert_eq!(identities.len(), 3);
+        assert_eq!(identities[&100], Some(signed("com.example.notes")));
+        assert_eq!(identities[&200], Some(signed("com.example.mail")));
+        assert_eq!(identities[&300], None, "no valid signature");
+        let mut asked = scripted.asked();
+        asked.sort_unstable();
+        assert_eq!(asked, vec![100, 200, 300]);
+    }
+
+    // A read that does not come back costs its own process an identity, and holds
+    // the request no longer than the budget.
+    #[test]
+    fn a_read_that_never_returns_has_no_identity_once_the_budget_is_spent() {
+        let scripted = Scripted::stuck_on(vec![(7, signed("com.example.stuck"))], vec![7]);
+        let reader = Reader::within(scripted.clone(), STUCK);
+
+        assert_eq!(reader.one(7), None);
+
+        scripted.release();
+    }
+
+    // Stuck reads keep their threads, so they are capped: past the cap a process is
+    // reported with no identity, and nothing is asked of the OS for it.
+    #[test]
+    fn stuck_reads_hold_at_most_the_cap_and_a_read_past_it_is_never_started() {
+        let scripted = Scripted::stuck_on(vec![(8, signed("com.example.fine"))], vec![7]);
+        let reader = Reader::within(scripted.clone(), STUCK);
+
+        for _ in 0..MAX_RUNNING_READS {
+            assert_eq!(reader.one(7), None);
+        }
+        assert_eq!(reader.one(8), None, "the cap is reached");
+        assert!(!scripted.asked().contains(&8), "{:?}", scripted.asked());
+
+        scripted.release();
+    }
+
+    // An id is compared by a policy and read in a reply: one no identifier could be
+    // proves nothing, and takes the whole identity with it.
+    #[test]
+    fn an_id_no_identifier_could_be_leaves_no_identity() {
+        let id = |text: &str| Some(text.to_string());
+
+        assert_eq!(
+            AppIdentity::checked(id("com.apple.iCal"), None, true),
+            Some(AppIdentity {
+                bundle_id: id("com.apple.iCal"),
+                team_id: None,
+                apple: true,
+            })
+        );
+        assert!(AppIdentity::checked(None, id("A1B2C3D4E5"), false).is_some());
+        assert!(AppIdentity::checked(id("com.example.x_y-z"), None, false).is_some());
+
+        for bad in [
+            "",
+            "com.example\nforged",
+            "com example",
+            "com.\u{1b}x",
+            "com.é",
+        ] {
+            assert_eq!(AppIdentity::checked(id(bad), None, false), None, "{bad:?}");
+            assert_eq!(
+                AppIdentity::checked(id("com.example"), id(bad), false),
+                None,
+                "team {bad:?}"
+            );
+        }
+        assert_eq!(
+            AppIdentity::checked(Some("a".repeat(MAX_ID_BYTES + 1)), None, false),
+            None
+        );
+        assert!(AppIdentity::checked(Some("a".repeat(MAX_ID_BYTES)), None, false).is_some());
+    }
+
+    #[test]
+    fn the_wire_names_all_three_fields_or_null() {
+        assert_eq!(
+            wire(Some(&AppIdentity {
+                bundle_id: Some("com.apple.iCal".to_string()),
+                team_id: None,
+                apple: true,
+            })),
+            json!({ "bundle_id": "com.apple.iCal", "team_id": null, "apple": true })
+        );
+        assert_eq!(wire(None), Value::Null);
+    }
+}

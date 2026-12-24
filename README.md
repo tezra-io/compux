@@ -76,6 +76,13 @@ What binding one buys, and what it costs:
 - **An unchanged window is an answer, not a timeout.** A window nobody is touching
   reports idle frames rather than pixels; a check over one comes back stable and
   unchanged, with the picture it was unchanged from.
+- **The application is named by its signature, not its name.** Every `windows`
+  row and the selection's reply carry `identity` (protocol 13): the bundle id, the
+  signing team and whether Apple signed it, as the owning process's code signature
+  proves them, or `nil` where nothing did (on Linux, always). The selection's is
+  read again from the process it bound; read it with `Compux.Protocol.identity/1`,
+  and hold a policy on the application to that one. PROTOCOL.md, "Which
+  application owns a window".
 - **Its controls are its own.** `elements` walks from the window's accessibility
   element where exactly one of the application's matched it (`ax_binding: "bound"`),
   and answers `ax_binding_unavailable` rather than listing the whole application's.

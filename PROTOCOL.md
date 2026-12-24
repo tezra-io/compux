@@ -1,13 +1,16 @@
-# The compux wire, protocol 12
+# The compux wire, protocol 13
 
 This is the contract between a caller (`Compux.Protocol`, and the Fermix engine above it) and the `compux`
-sidecar, for what protocol 12 adds and changes. Everything protocol 11 had and this page does not mention is
+sidecar, for what protocols 12 and 13 add and change. Everything protocol 11 had and this page does not mention is
 unchanged: the tagged frames, the generations, `mutation_seq`, `deadline_ms`, observations, bound targets and the
 `check` kinds `image` and `none`. The README describes the protocol-11 surface in prose.
 
 Protocol 12 is M86 stage P2: the model's surface, defined once for macOS and Linux. The macOS build answers all of
 it. The Linux build answers the same wire through AT-SPI from M86 L1, all but `inspect`, and binds a window on X11
 only (M86 L3, §1.2). The refusals only Linux answers are named here with the rest.
+
+Protocol 13 is M119's: every `windows` row and every `select_target` reply names the application that owns the
+window by what the owning process's code signature proves (§10). It adds that field and no refusal.
 
 Every example is one JSON line on the wire, shown wrapped. Envelope fields (`sidecar_generation`,
 `session_generation`, `authorization_generation`, `mutation_seq`, `deadline_ms`) are left out of the examples where
@@ -16,7 +19,7 @@ they are as protocol 11 had them.
 ## 1. `hello`
 
 ```json
-{"type":"response","request_id":"h1","ok":true,"protocol_version":12,"compux_version":"0.12.1",
+{"type":"response","request_id":"h1","ok":true,"protocol_version":13,"compux_version":"0.12.1",
  "actions":["screenshot","left_click","right_click","double_click","mouse_move","left_click_drag","scroll",
             "type","key","wait","inspect","wait_for_change","paste","elements","windows","press","set_value",
             "focus","select","toggle","expand","collapse","scroll_to","wait_for","select_target","release_target"],
@@ -26,7 +29,7 @@ they are as protocol 11 had them.
  "sidecar_generation":"7c1e…","session_generation":1}
 ```
 
-- `protocol_version` is 12. A library at 12 refuses any other sidecar, as before.
+- `protocol_version` is 13. A library at 13 refuses any other sidecar, as before.
 - `actions` lists only what this build can do (protocol 11 rule, M86 F1).
   - **macOS:** the list above.
   - **Linux:** the list above without `inspect`. A request for `inspect` is `unknown_action`: a Linux session does
@@ -105,7 +108,7 @@ they are as protocol 11 had them.
 - **The windows.** `windows` reads the window manager's `_NET_CLIENT_LIST_STACKING`, front to back, at most 512
   clients (a longer list is refused, never cut). A window's `bounds` are what the person sees: the client's
   rectangle less the shadow GTK draws inside it (`_GTK_FRAME_EXTENTS`), plus the frame the window manager draws
-  around it (`_NET_FRAME_EXTENTS`). Its process is its `_NET_WM_PID`.
+  around it (`_NET_FRAME_EXTENTS`). Its process is its `_NET_WM_PID`, and its `identity` is `null` (§10).
 - **The binding** is the window's X id, the X connection that watches it from the moment it is bound, and its
   process with that process's start time. A window that names no process (no `_NET_WM_PID`, as a Qt popup) is
   refused `target_binding_unavailable`, and so is one whose process, read again once the watch holds it, is not
@@ -730,7 +733,7 @@ A pointer action by `element_ref` (`left_click` and the rest) needs only `bounds
 
 ## 7. Refusals
 
-Every `error` code protocol 12 answers. "Linux" marks the ones only the Linux build answers.
+Every `error` code protocol 13 answers; protocol 13 adds none. "Linux" marks the ones only the Linux build answers.
 
 **Frames and arguments**
 
@@ -775,7 +778,7 @@ Every `error` code protocol 12 answers. "Linux" marks the ones only the Linux bu
 
 | Code | When |
 |---|---|
-| `target_unavailable` | The bound window is gone, or the `target_id` is not the one bound. On Linux (X11) also a window destroyed after it was bound, whatever window has its id now, and a window whose process would not say when it started. |
+| `target_unavailable` | The bound window is gone, or the `target_id` is not the one bound. At `select_target` also a window whose process quit while it was being bound (§10). On Linux (X11) also a window destroyed after it was bound, whatever window has its id now, and a window whose process would not say when it started. |
 | `target_minimized` | The bound window is minimized. |
 | `target_obstructed` | A pixel action on the bound window where something covers that point. |
 | `control_surface_unavailable` | No ownership badge is running for a mutation on a bound window: on Linux, `compux-indicator-x11` is not beside the helper, or it exited (§1.2). |
@@ -916,7 +919,7 @@ whose open files cannot be listed is taken as one); its fields are counted (`AXN
 
 ```json
 {"type":"request","request_id":"o-start","action":"observe_start","params":{"apps":["fixture_gtk3.py","Chromium"]}}
-{"type":"ack","action":"observe_start","ok":true,"protocol_version":12}
+{"type":"ack","action":"observe_start","ok":true,"protocol_version":13}
 {"type":"event","v":1,"ts":1763130000000,"seq":1,"boot_id":"compux-4711-…","kind":"app.activated",
  "app":{"bundle_id":"fixture_gtk3.py","name":"fixture_gtk3.py","pid":4711}}
 {"type":"event","v":1,"ts":1763130000004,"seq":2,"boot_id":"compux-4711-…","kind":"window.focused",
@@ -998,3 +1001,54 @@ whose open files cannot be listed is taken as one); its fields are counted (`AXN
   (`GetConnectionUnixProcessID`, `/proc/<pid>/exe`), and no change to the session: an application whose toolkit publishes no tree (Qt without
   `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`, a Chromium or Electron one without its switches, a GTK 4 one started before
   the bus) is not switched on, and records nothing.
+
+## 10. Which application owns a window (protocol 13)
+
+A window's `app` is the name its process shows, and any process can show any name. Protocol 13 adds what the owning
+process's code signature proves, as `identity`, to every `windows` row and to the `select_target` reply:
+
+```json
+{"type":"response","request_id":"w1","ok":true,
+ "windows":[{"id":4711,"app":"Calendar","title":"Calendar","focused":true,"region":{"x":0,"y":25,"w":1280,"h":775},
+             "identity":{"bundle_id":"com.apple.iCal","team_id":null,"apple":true}},
+            {"id":4802,"app":"Xcode","title":"main.rs","focused":false,"region":{"x":200,"y":60,"w":1080,"h":740},
+             "identity":{"bundle_id":"com.apple.dt.Xcode","team_id":"59GAB85EFG","apple":false}},
+            {"id":4810,"app":"Calendar","title":"Calendar","focused":false,"region":{"x":90,"y":90,"w":640,"h":480},
+             "identity":null}],
+ "observation_id":"7c1e-3",…}
+{"type":"response","request_id":"s1","ok":true,"target_id":"t1","target_generation":1,"window_id":4711,
+ "app":"Calendar","title":"Calendar","identity":{"bundle_id":"com.apple.iCal","team_id":null,"apple":true},
+ "methods":["foreground_hid","ax"],"ax_binding":"bound","observation_id":"7c1e-4",…}
+```
+
+The third window calls itself Calendar too, and its process proved nothing.
+
+| Field | Meaning |
+|---|---|
+| `bundle_id` | The `CFBundleIdentifier` of the Info.plist the signature seals. `null` for code that is no bundle (a command-line tool). |
+| `team_id` | The team that signed the code. `null` for Apple's own code and for an ad-hoc signature. |
+| `apple` | The code satisfies `anchor apple`: Apple signed it as its own, as it signs the system's applications. A Mac App Store or Developer ID signature is `false`, Apple's applications from the Mac App Store included (Xcode answers its team). |
+
+- **How it is read (macOS).** From the process, by its pid: the Security framework finds the code the process runs
+  and validates it dynamically, the code directory on disk (the Info.plist included) against the hash the kernel
+  loaded the process under, with no network access, so no revocation is checked online. Then `anchor apple` is
+  checked and the signing information read. Nothing is taken from a title, a name, a path or LaunchServices.
+- **`null`** means nothing was proved, and a policy reads it as unknown, never as a match. It is `null` where:
+  - the signature cannot be read or is not valid: unsigned code, code that is not what its signature seals, an
+    application updated on disk since it started (until it starts again);
+  - an id is not one an identifier can be (empty, longer than 255 bytes, or anything but printable ASCII). An id is
+    never altered to fit, and never sent without the rest;
+  - the window names no process;
+  - its process's read had not answered 500 ms into the request (a disk that does not answer), or 64 reads were
+    still running when it was asked;
+  - on Linux (X11), always. A window's `_NET_WM_PID` and `WM_CLASS` are properties its client writes for itself, and
+    nothing the X server holds ties a window to code that can be checked, so an identity read from them would be the
+    name again.
+- **Per request.** A listing reads each distinct process once, all at the same time, and keeps nothing for the next
+  request: a pid is reused. It waits at most 500 ms for its identities and then answers, a row not yet proved
+  `null`.
+- **At selection** the identity is read again, from the bound process, once the binding holds the window and that
+  process's start time; a row's `identity` is what was true when it was listed. A process that is no longer the one
+  the binding took once its identity has been read (it quit, and its pid may be another's) is refused
+  `target_unavailable`, and nothing is bound. A policy on the application holds to the `select_target` reply's
+  `identity`.

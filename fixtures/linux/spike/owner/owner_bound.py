@@ -211,7 +211,7 @@ def main():
         os.makedirs(args.save, exist_ok=True)
     helper = Helper(args.binary)
     try:
-        hello = helper.ask("hello", protocol_version=12)
+        hello = helper.ask("hello", protocol_version=13)
         print("hello   ", shown(hello, None), flush=True)
         helper.generations["sidecar_generation"] = hello.get("sidecar_generation")
         window = window_id(helper, args.title)

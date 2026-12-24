@@ -709,5 +709,24 @@ defmodule CompuxTest do
 
       assert :ok = Compux.stop(cu)
     end
+
+    # v13: a selection names the application that owns the window by what its
+    # process's signature proves, and the field reaches the caller as the helper
+    # wrote it.
+    test "a selection carries the bound application's identity" do
+      assert {:ok, cu} = Compux.start(binary_path: @fake)
+
+      assert {:ok, bound} = Compux.select_target(cu, 4711)
+
+      assert Compux.Protocol.identity(bound) ==
+               {:ok,
+                %{
+                  "bundle_id" => "com.example.fixture",
+                  "team_id" => "A1B2C3D4E5",
+                  "apple" => false
+                }}
+
+      assert :ok = Compux.stop(cu)
+    end
   end
 end
