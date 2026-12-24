@@ -34,8 +34,9 @@
 #   * TARGETS (protocol 11): `select_target` answers a `target_id` with the shape
 #     the helper answers — methods, an `ax_binding`, and a first observation of the
 #     window, and since protocol 13 the `identity` its process's signature
-#     proves and the `target_mode` it was bound in, which the receipt of every
-#     action naming it repeats: a semantic binding answers `ax` alone
+#     proves and the `target_mode` it was bound in, which a listing, a wait or a
+#     screenshot of the window and the receipt of every action naming it repeat: a
+#     semantic binding answers `ax` alone
 #     and no observation, and a selection naming neither mode is
 #     `invalid_argument` — and an action naming a `target_id` nobody minted is refused
 #     `target_unavailable` with the `not_sent` receipt, so a consumer that stopped
@@ -208,6 +209,15 @@ sub mode_for {
     my ($line) = @_;
     return '' unless defined $TARGET && $line =~ /"target_id":"\Q$TARGET\E"/;
     return qq(,"target_mode":"$TARGET_MODE");
+}
+
+# A read-only reply about the bound window notes it, as the helper's does: its id,
+# the mode it was bound in, and the windows of its own that appeared since (none
+# here). One at the display notes nothing.
+sub noted_for {
+    my ($line) = @_;
+    return '' unless defined $TARGET && $line =~ /"target_id":"\Q$TARGET\E"/;
+    return qq("target_id":"$TARGET","target_mode":"$TARGET_MODE","children":[],);
 }
 
 sub ok_response {
@@ -546,7 +556,7 @@ sub request {
     }
 
     if ($action eq 'wait_for') {
-        ok_response($id, '"met":false,"looks":2,"waited_ms":100', $line);
+        ok_response($id, noted_for($line) . '"met":false,"looks":2,"waited_ms":100', $line);
         return;
     }
 
@@ -557,7 +567,8 @@ sub request {
         $ELEMENTS{$obs} = { e1 => 1, e2 => 1 };
         my $checked = $BOLD_ON ? 'true' : 'false';
         ok_response($id,
-            qq("elements":[{"element_ref":"e1","role":"button","native_role":"AXButton",)
+            noted_for($line)
+            . qq("elements":[{"element_ref":"e1","role":"button","native_role":"AXButton",)
             . qq("label":"Save","enabled":true,"verbs":["press","focus"],)
             . qq("bounds":{"x":10,"y":20,"w":60,"h":24},"path":["Document"],)
             . qq("x":40,"y":32},)
@@ -576,7 +587,8 @@ sub request {
         my $obs = "fake-$OBS_COUNTER";
         $OBSERVED{$obs} = 1;
         ok_response($id,
-            qq("mime":"image/png","width":$SENT_W,"height":$SENT_H,"data":"AAA",)
+            noted_for($line)
+            . qq("mime":"image/png","width":$SENT_W,"height":$SENT_H,"data":"AAA",)
             . qq("observation_id":"$obs","observation_kind":"image",)
             . qq("captured_at_monotonic_ns":1,"frame_seq":$OBS_COUNTER),
             $line, 1);

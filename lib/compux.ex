@@ -487,9 +487,9 @@ defmodule Compux do
   (v13, `Compux.Protocol.app_identity/1`), the `methods` this binding really offers
   (`ax` alone on a semantic binding; on a visual one `foreground_hid`, plus `ax`
   where exactly one of the application's accessibility windows matched this one),
-  `ax_binding`, and for a visual binding a first observation of the window. Every
-  receipt of an action naming the window carries its `target_mode` too, read by
-  the same function.
+  `ax_binding`, and for a visual binding a first observation of the window. A
+  screenshot, listing or wait naming the window, and the receipt of an action
+  naming it, carry its `target_mode` too, read by the same function.
 
   One target per helper: selecting again replaces it, and moving to the other mode
   is selecting again. A bound window is watched, so an action that names one is

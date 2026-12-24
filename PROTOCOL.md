@@ -12,7 +12,8 @@ only (M86 L3, §1.2). The refusals only Linux answers are named here with the re
 Protocol 13 is M119's: every `windows` row and every `select_target` reply names the application that owns the
 window by what the owning process's code signature proves (§10.1), and `select_target` binds a window in the mode
 its caller names, by its controls alone or in its pixels too (§10.2). It adds `identity`, the request argument
-`mode`, `target_modes`, and `target_mode` wherever a reply or receipt reports a binding's mode, and two refusals.
+`mode`, `target_modes`, and `target_mode` on every reply about the bound window and every receipt of an action
+naming it (§10.2), and two refusals.
 
 Every example is one JSON line on the wire, shown wrapped. Envelope fields (`sidecar_generation`,
 `session_generation`, `authorization_generation`, `mutation_seq`, `deadline_ms`) are left out of the examples where
@@ -1106,8 +1107,17 @@ selection, which replaces the binding as any selection does.
 ```
 
 A visual selection answers as §10.1's does, with `"target_mode":"visual"` and its observation. The mode is named
-`mode` where a request asks for it and `target_mode` wherever a reply or receipt reports it, beside `target_id` and
-`target_generation`. `hello`'s `capabilities.target_modes` says which modes this session binds in:
+`mode` where a request asks for it and `target_mode` where a reply reports it, and these report it:
+
+- the selection, beside `target_id` and `target_generation`;
+- every reply that notes the bound window, beside its `target_id` and `children`: a `screenshot`, an `elements`
+  listing or drill, a `wait_for` met or not, and an action's `image` check, each naming that window's `target_id`;
+- the receipt of every action naming the bound window, the ones it refuses included.
+
+Nothing else does. A refused read-only request has no receipt to carry it, and a request the reader answers
+before it reaches the binding, `busy` or a line refused as it is parsed, gets a `not_sent` receipt with no mode.
+
+`hello`'s `capabilities.target_modes` says which modes this session binds in:
 
 | Session | `target_modes` |
 |---|---|
@@ -1153,7 +1163,8 @@ nothing it proves with a picture:
 
 A request on a semantic binding is never served by starting a capture and never moves the pointer in place of a
 verb: the refusal names what needed a picture, and says to work by control or select the window again with mode
-`visual`. Every receipt of an action naming the bound window carries the binding's `target_mode`, refusals included:
+`visual`. The receipt of an action naming the bound window carries the binding's `target_mode`, a refusal's
+included, as the list above says:
 
 ```json
 {"type":"response","request_id":"r4","ok":false,"error":"visual_binding_required",

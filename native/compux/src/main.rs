@@ -2726,8 +2726,8 @@ fn marks_from(bound: bool, worker: &Worker) -> MarksFrom {
     })
 }
 
-/// Say which window a reply is about, and which of that application's other windows
-/// have appeared since it was bound.
+/// Say which window a reply is about, the mode it is bound in, and which of that
+/// application's other windows have appeared since it was bound.
 ///
 /// On every reply that looks at THAT target, because a sheet that opened is the one
 /// thing a caller cannot see in a picture of the window it was covering — and on no
@@ -2748,6 +2748,10 @@ fn note_target(payload: &mut Value, worker: &Worker, about_target: bool) -> Resu
     let children = target::children(target, &worker.windows)?;
 
     object.insert("target_id".to_string(), json!(target.id));
+    object.insert(
+        "target_mode".to_string(),
+        json!(target.sight.mode().as_str()),
+    );
     object.insert("children".to_string(), Value::Array(children));
     Ok(())
 }
@@ -5051,10 +5055,8 @@ fn scene_for(
 
 /// Wait on the tree (protocol 12). Read-only: it sends nothing however long it
 /// looks. Not met by the deadline is an answer, not a failure; met on a condition
-/// that names what matched lists it, with references, in a new observation. A
-/// binding it names is proved before the wait, and what was found is drawn in the
-/// window as it is once found: a window that moved while it was read has its rows
-/// where the next click aims.
+/// that names what matched lists it ([`list_found`]). A binding it names is proved
+/// before the wait, and either answer notes it.
 fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<Value, Failure> {
     let until = request.until.as_ref().ok_or_else(|| {
         Failure::new(
@@ -5077,10 +5079,24 @@ fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
     if let (Some(object), Some(truncated)) = (payload.as_object_mut(), waited.truncated) {
         object.insert("truncated".to_string(), json!(truncated));
     }
-    let Some(found) = waited.found else {
-        return Ok(payload);
-    };
+    if let Some(found) = waited.found {
+        list_found(request, found, &scene, &mut payload, gate, worker)?;
+    }
+    note_target(&mut payload, worker, request.target_id.is_some())?;
+    Ok(payload)
+}
 
+/// What a met wait found, with references, in a new observation, drawn in the
+/// window as it is once found: a window that moved while it was read has its rows
+/// where the next click aims.
+fn list_found(
+    request: &wire::Request,
+    found: tree::Walk,
+    scene: &semantic::Scene,
+    payload: &mut Value,
+    gate: &Gate,
+    worker: &mut Worker,
+) -> Result<(), Failure> {
     let view = view(request, gate, worker)?;
     let under = semantic_target_id(request, &view);
     let (display, geom, region) = listing_frame(request, &view, gate, worker)?;
@@ -5094,7 +5110,7 @@ fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
     };
     let (placed, _hidden) = in_view(found.nodes, view.geom, view.region);
     let (items, entries) = listed_nodes(placed, owner.is_some(), 0, None, &view);
-    merge_into(&mut payload, json!({ "elements": items }));
+    merge_into(payload, json!({ "elements": items }));
     let bound = scene.window.as_ref().map(|window| window.id);
     let observation = mint_semantic(
         worker,
@@ -5104,8 +5120,8 @@ fn wait_for(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result
         retained(owner, bound, entries),
         under,
     );
-    name_observation(&mut payload, &observation);
-    Ok(payload)
+    name_observation(payload, &observation);
+    Ok(())
 }
 
 /// A control that is still there, as `element_after` publishes it: its facts, and
@@ -5374,6 +5390,7 @@ fn drill(
 ) -> Result<Value, Failure> {
     let view = view(request, gate, worker)?;
     let under = semantic_target_id(request, &view);
+    let about_target = view.bound.is_some();
     let observation = observed(request, worker)?;
     let named = observation.elements.clone().ok_or_else(no_longer_there)?;
     let entry = named.get(root).ok_or_else(|| {
@@ -5417,6 +5434,7 @@ fn drill(
         named.bound,
         held,
     )));
+    note_target(&mut payload, worker, about_target)?;
     let minted = mint_semantic(worker, &display, geom, region, elements, under);
     name_observation(&mut payload, &minted);
     Ok(payload)
@@ -13182,6 +13200,51 @@ mod tests {
                     assert!(element.get(placed).is_none(), "{placed}: {element}");
                 }
             }
+        }
+    }
+
+    // Every reply that looks at the bound window says the binding's mode beside
+    // its target_id: a listing, a drill, a wait met or not, and a screenshot of a
+    // visual binding. A reply at the display says neither.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_reply_about_the_bound_window_says_its_mode() {
+        let mut session = Semantic::new();
+        let observation = session.listing();
+        let listing = session.replies.last().cloned().expect("the listing");
+        let drilled = session.serve(json!({
+            "action": "elements", "target_id": "t1", "observation_id": observation,
+            "root": "e1"
+        }));
+        let met = session.serve(json!({
+            "action": "wait_for", "target_id": "t1",
+            "until": {"kind": "appears", "role": "button", "name": "save"}
+        }));
+        let not_met = session.serve(json!({
+            "action": "wait_for", "target_id": "t1",
+            "until": {"kind": "appears", "role": "dialog", "timeout_ms": 1}
+        }));
+        for reply in [&listing, &drilled, &met, &not_met] {
+            assert_eq!(reply["target_id"], json!("t1"), "{reply}");
+            assert_eq!(reply["target_mode"], json!("semantic"), "{reply}");
+        }
+        let at_display = session.serve(json!({
+            "action": "wait_for",
+            "until": {"kind": "appears", "role": "dialog", "timeout_ms": 1}
+        }));
+        assert_eq!(at_display["ok"], json!(true), "{at_display}");
+        for noted in ["target_id", "target_mode"] {
+            assert!(at_display.get(noted).is_none(), "{noted}: {at_display}");
+        }
+
+        let mut session = Semantic::new();
+        session.bind_visual();
+        for body in [
+            json!({"action": "elements", "target_id": "t1"}),
+            json!({"action": "screenshot", "target_id": "t1"}),
+        ] {
+            let reply = session.serve(body.clone());
+            assert_eq!(reply["target_mode"], json!("visual"), "{body}: {reply}");
         }
     }
 

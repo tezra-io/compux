@@ -70,8 +70,10 @@ its `target_id`. A screenshot, a click or a key on it is refused
 `Compux.windows(cu, mode: :semantic)` to choose one without reading a display;
 `hello`'s `capabilities["target_modes"]` says which modes the session offers. X11
 binds `:visual` only. `Compux.Protocol.target_mode/1` reads the mode back from the
-selection, or from the reply of any action that names the window. PROTOCOL.md, "Two
-binding modes".
+selection, from a screenshot, listing or wait that names the window, or from the
+receipt of an action that names it. A refusal of a read-only request carries no
+mode, and neither does `busy` or a request refused before it is parsed. PROTOCOL.md,
+"Two binding modes".
 
 What binding one buys, and what it costs:
 

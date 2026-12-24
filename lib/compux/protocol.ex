@@ -141,7 +141,8 @@ defmodule Compux.Protocol do
   # `visual` is protocol 11's binding. What needs a picture on a semantic binding is
   # refused `visual_binding_required`, never served by starting a capture, and a
   # session that cannot bind semantic (X11) refuses it `semantic_binding_unavailable`.
-  # `windows` may name the mode it lists for. `mode/1` reads a selection's.
+  # `windows` may name the mode it lists for. `target_mode/1` reads the mode a
+  # reply about the bound window reports.
   @protocol_version 13
 
   # The systems whose helper of this release answers `observe_start` with a
@@ -345,10 +346,14 @@ defmodule Compux.Protocol do
   @doc """
   The mode of the binding a reply reports, as its `"target_mode"` (v13, PROTOCOL.md
   §10.2): `{:ok, :semantic}` or `{:ok, :visual}`. Read from a `select_target`
-  reply, from the reply of an action that named the window (its receipt says the
-  mode), or from that receipt itself. Any other value, a map without the field (an
-  action that named no window, or a helper before protocol 13), or anything but a
-  map is `{:error, reason}`.
+  reply; from a `screenshot`, `elements` or `wait_for` reply that named the window,
+  or one with an image check, which carry it beside their `target_id`; from the
+  reply of an action that named the window, whose receipt says it, refusals
+  included; or from that receipt itself. Any other value, anything but a map, or a
+  map without the field is `{:error, reason}`. These carry none: a reply to a
+  request that named no window, a refused read-only request (it has no receipt),
+  `busy` and a request refused before it was parsed (the helper answers those
+  before it looks at the binding), and any reply from a helper before protocol 13.
   """
   @spec target_mode(term()) :: {:ok, :semantic | :visual} | {:error, String.t()}
   def target_mode(%{"target_mode" => mode}), do: known_target_mode(mode)
@@ -357,8 +362,8 @@ defmodule Compux.Protocol do
   def target_mode(reply) when is_map(reply),
     do:
       {:error,
-       "the reply carries no target_mode: its action named no window, or it is not a " <>
-         "protocol-13 reply"}
+       "the reply carries no target_mode: its request named no window, it is a refusal " <>
+         "that carries none, or it is not a protocol-13 reply"}
 
   def target_mode(other),
     do: {:error, "a binding's mode is read from a reply or receipt map, not #{inspect(other)}"}

@@ -794,9 +794,9 @@ defmodule CompuxTest do
     end
 
     # v13: a semantic selection answers its target_mode and `ax` alone, and no
-    # picture of the window; the receipt of an action naming the window says the
-    # same mode, and one naming none says none; the handshake says which modes the
-    # helper binds in.
+    # picture of the window; a reply about the window and the receipt of an action
+    # naming it say the same mode, and one naming none says none; the handshake
+    # says which modes the helper binds in.
     test "a semantic selection names its target_mode and carries no observation" do
       assert {:ok, cu} = Compux.start(binary_path: @fake)
       assert Compux.info(cu).capabilities["target_modes"] == ["semantic", "visual"]
@@ -809,6 +809,14 @@ defmodule CompuxTest do
 
       target = bound["target_id"]
       assert {:ok, listed} = Compux.elements(cu, target_id: target)
+      assert Compux.Protocol.target_mode(listed) == {:ok, :semantic}
+
+      assert {:ok, waited} =
+               Compux.wait_for(cu, %{"kind" => "menu_open", "timeout_ms" => 100},
+                 target_id: target
+               )
+
+      assert Compux.Protocol.target_mode(waited) == {:ok, :semantic}
 
       assert {:ok, pressed} =
                Compux.press(cu, "e1", observation_id: listed["observation_id"], target_id: target)
@@ -816,6 +824,7 @@ defmodule CompuxTest do
       assert Compux.Protocol.target_mode(pressed) == {:ok, :semantic}
 
       assert {:ok, at_display} = Compux.elements(cu)
+      assert {:error, _named_none} = Compux.Protocol.target_mode(at_display)
 
       assert {:ok, pressed} =
                Compux.press(cu, "e1", observation_id: at_display["observation_id"])
@@ -825,6 +834,9 @@ defmodule CompuxTest do
       assert {:ok, rebound} = Compux.select_target(cu, 4711, :visual)
       assert Compux.Protocol.target_mode(rebound) == {:ok, :visual}
       assert is_binary(rebound["observation_id"])
+
+      assert {:ok, shot} = Compux.screenshot(cu, target_id: rebound["target_id"])
+      assert Compux.Protocol.target_mode(shot) == {:ok, :visual}
 
       assert :ok = Compux.stop(cu)
     end
