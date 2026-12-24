@@ -34,7 +34,9 @@
 #   * TARGETS (protocol 11): `select_target` answers a `target_id` with the shape
 #     the helper answers — methods, an `ax_binding`, and a first observation of the
 #     window, and since protocol 13 the `identity` its process's signature
-#     proves — and an action naming a `target_id` nobody minted is refused
+#     proves and the `mode` it was bound in: a semantic binding answers `ax` alone
+#     and no observation, and a selection naming neither mode is
+#     `invalid_argument` — and an action naming a `target_id` nobody minted is refused
 #     `target_unavailable` with the `not_sent` receipt, so a consumer that stopped
 #     checking would be caught. The `indicator` action emits the `session_event`
 #     the ownership badge produces, carrying the authority the gate minted when it
@@ -73,9 +75,10 @@
 #   press, set_value, focus, select, toggle, expand, collapse, scroll_to
 #                 -> addressed by element_ref inside an observation
 #   wait_for      -> a condition that never held (`met: false`)
-#   windows       -> two rows: one with an identity, one with none (protocol 13)
-#   select_target -> bind a window: a target_id, its identity, its methods, a first
-#                    observation
+#   windows       -> two rows: one with an identity, one with none (protocol 13),
+#                    placed and observed unless the listing is for a semantic binding
+#   select_target -> bind a window in the mode named: a target_id, its identity, its
+#                    mode, its methods, and for a visual binding a first observation
 #   release_target-> let the bound window go (ok whether or not one was bound)
 #   indicator     -> the ownership indicator's own Pause, as a session_event that
 #                    carries the NEW authority the gate minted when it installed it
@@ -399,16 +402,26 @@ sub request {
     }
 
     if ($action eq 'select_target') {
+        my ($mode) = $line =~ /"mode":"(semantic|visual)"/;
+        if (!defined $mode) {
+            refuse($id, 'invalid_argument', 'select_target needs mode', $line);
+            return;
+        }
         $TARGET_COUNTER++;
         $TARGET = "t$TARGET_COUNTER";
+        my $bound = qq("target_id":"$TARGET","app":"FixtureApp","title":"Untitled",)
+            . qq("identity":{"bundle_id":"com.example.fixture","team_id":"A1B2C3D4E5","apple":false},)
+            . qq("mode":"$mode","ax_binding":"bound","target_generation":$TARGET_COUNTER,);
+        if ($mode eq 'semantic') {
+            ok_response($id, $bound . qq("methods":["ax"],"children":[]), $line);
+            return;
+        }
         $OBS_COUNTER++;
         my $obs = "fake-$OBS_COUNTER";
         $OBSERVED{$obs} = 1;
         ok_response($id,
-            qq("target_id":"$TARGET","app":"FixtureApp","title":"Untitled",)
-            . qq("identity":{"bundle_id":"com.example.fixture","team_id":"A1B2C3D4E5","apple":false},)
-            . qq("methods":["foreground_hid","ax"],"ax_binding":"bound",)
-            . qq("target_generation":$TARGET_COUNTER,)
+            $bound
+            . qq("methods":["foreground_hid","ax"],)
             . qq("mime":"image/png","width":$SENT_W,"height":$SENT_H,"data":"AAA",)
             . qq("observation_id":"$obs","observation_kind":"image",)
             . qq("captured_at_monotonic_ns":1,"frame_seq":$OBS_COUNTER),
@@ -417,21 +430,29 @@ sub request {
     }
 
     # Protocol 13: two rows in the helper's shape, one whose process proved an
-    # identity and one whose process proved none. Like the default it says which
-    # `mutation_seq` it saw, so a test can see a read carried none.
+    # identity and one whose process proved none. A listing for a visual binding
+    # places each row and mints an observation; one for a semantic binding
+    # (`"mode":"semantic"`) places nothing and mints none. Like the default it says
+    # which `mutation_seq` it saw, so a test can see a read carried none.
     if ($action eq 'windows') {
         my ($seq) = $line =~ /"mutation_seq":(\d+)/;
         $seq = 'null' unless defined $seq;
-        $OBS_COUNTER++;
-        my $obs = "fake-$OBS_COUNTER";
+        my $semantic = $line =~ /"mode":"semantic"/;
+        my ($first, $second, $observed) = ('', '', '');
+        if (!$semantic) {
+            $first = qq("region":{"x":0,"y":0,"w":800,"h":600},);
+            $second = qq("region":{"x":40,"y":40,"w":400,"h":300},);
+            $OBS_COUNTER++;
+            $observed = qq("observation_id":"fake-$OBS_COUNTER","observation_kind":"semantic",)
+                . qq("captured_at_monotonic_ns":1,);
+        }
         ok_response($id,
             qq("windows":[{"id":4711,"app":"FixtureApp","title":"Untitled","focused":true,)
-            . qq("region":{"x":0,"y":0,"w":800,"h":600},)
+            . $first
             . qq("identity":{"bundle_id":"com.example.fixture","team_id":"A1B2C3D4E5","apple":false}},)
             . qq({"id":4712,"app":"FixtureApp","title":"Untitled","focused":false,)
-            . qq("region":{"x":40,"y":40,"w":400,"h":300},"identity":null}],)
-            . qq("observation_id":"$obs","observation_kind":"semantic",)
-            . qq("captured_at_monotonic_ns":1,"seen_mutation_seq":$seq),
+            . $second . qq("identity":null}],)
+            . $observed . qq("seen_mutation_seq":$seq),
             $line);
         return;
     }
@@ -592,7 +613,8 @@ sub request {
             . qq("actions":["screenshot","select_target","release_target"],)
             . qq("capabilities":{"input_methods":["foreground_hid"],)
             . qq("controls":["pause","resume","release"],)
-            . qq("targets":true,"capture_methods":["display","window"],)
+            . qq("targets":true,"target_modes":["semantic","visual"],)
+            . qq("capture_methods":["display","window"],)
             . qq("indicator":"present",)
             . qq("observations":{"max":3,"ttl_ms":30000}}}\n);
     }

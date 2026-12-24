@@ -48,18 +48,27 @@ work inside it).
 
 ## One window, bound
 
-`select_target` takes the `id` a `windows` listing gave a window and binds it. Pass
-the `target_id` it answers as `:target_id` from then on, and the helper answers from
-that window's own stream of frames, in that window's own coordinates:
+`select_target` takes the `id` a `windows` listing gave a window and binds it in the
+mode you name. Pass the `target_id` it answers as `:target_id` from then on. Bound
+`:visual`, the helper answers from that window's own stream of frames, in that
+window's own coordinates:
 
 ```elixir
 {:ok, list}  = Compux.windows(cu)
 [window | _] = list["windows"]
-{:ok, bound} = Compux.select_target(cu, window["id"])
+{:ok, bound} = Compux.select_target(cu, window["id"], :visual)
 
 {:ok, shot} = Compux.screenshot(cu, target_id: bound["target_id"])
 :ok = Compux.release_target(cu)
 ```
+
+Bound `:semantic` (protocol 13, macOS), the window is worked in by its controls
+alone: nothing of it is captured, `elements` lists its controls with no points, and
+the verbs on a reference act on them. A screenshot, a click or a key on it is
+refused `visual_binding_required` rather than served from a picture. List with
+`Compux.windows(cu, mode: :semantic)` to choose one without reading a display;
+`hello`'s `capabilities["target_modes"]` says which modes the session offers. X11
+binds `:visual` only. PROTOCOL.md, "Two binding modes".
 
 What binding one buys, and what it costs:
 

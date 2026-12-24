@@ -134,6 +134,14 @@ defmodule Compux.Protocol do
   # one — read from the bound process itself at selection. A policy on that field
   # cannot be kept against a helper that never sends it, so the version bumps and
   # the handshake refuses the pairing. `app_identity/1` reads it.
+  #
+  # v13 also binds a window in one of two modes, which `select_target` must name
+  # (PROTOCOL.md §10.2): `semantic` works in it by its controls alone — no picture
+  # of it, no point in it, nothing the person's pointer or keys are moved for — and
+  # `visual` is protocol 11's binding. What needs a picture on a semantic binding is
+  # refused `visual_binding_required`, never served by starting a capture, and a
+  # session that cannot bind semantic (X11) refuses it `semantic_binding_unavailable`.
+  # `windows` may name the mode it lists for. `mode/1` reads a selection's.
   @protocol_version 13
 
   # The systems whose helper of this release answers `observe_start` with a
@@ -143,6 +151,9 @@ defmodule Compux.Protocol do
   # know whether the helper it is paired with can record there: the release pairs
   # them, as it pairs the actions.
   @history_systems [:macos, :linux]
+
+  # v13: what a window is bound in (PROTOCOL.md §10.2), named at every selection.
+  @target_modes ~w(semantic visual)
 
   @actions ~w(screenshot left_click right_click double_click mouse_move left_click_drag scroll type key wait inspect wait_for_change paste elements windows press set_value focus select toggle expand collapse scroll_to wait_for select_target release_target)
 
@@ -243,7 +254,8 @@ defmodule Compux.Protocol do
                focus_refused ax_action_failed ax_timed_out scope_not_found
                accessibility_unavailable ambiguous_element identity_unknown
                toolkit_accessibility_off text_outside_layout consent_refused consent_timeout
-               pixels_unavailable no_active_window keyboard_not_neutral)
+               pixels_unavailable no_active_window keyboard_not_neutral
+               visual_binding_required semantic_binding_unavailable)
 
   # v12: what each kind of `until` condition reads, beside `kind` and `timeout_ms`
   # (PROTOCOL.md §5.1). A field a kind does not read is refused, never dropped.
@@ -329,6 +341,22 @@ defmodule Compux.Protocol do
 
   def app_identity(other),
     do: {:error, "a window's identity is read from a reply map, not #{inspect(other)}"}
+
+  @doc """
+  The mode a `select_target` reply says the window was bound in (v13, PROTOCOL.md
+  §10.2): `{:ok, :semantic}` or `{:ok, :visual}`. Every receipt of an action that
+  named the window says the same as `"target_mode"`. Any other value, or a reply
+  without the field, is `{:error, reason}`.
+  """
+  @spec mode(map()) :: {:ok, :semantic | :visual} | {:error, String.t()}
+  def mode(%{"mode" => "semantic"}), do: {:ok, :semantic}
+  def mode(%{"mode" => "visual"}), do: {:ok, :visual}
+
+  def mode(%{"mode" => other}),
+    do: {:error, "mode is not one protocol 13 sends: #{inspect(other)}"}
+
+  def mode(reply) when is_map(reply),
+    do: {:error, "the reply carries no mode: it is not a protocol-13 select_target reply"}
 
   # Printable ASCII, 1 to 255 bytes: the helper sends null rather than an id outside
   # that, so one arriving here is a helper this library does not speak to.
@@ -664,15 +692,13 @@ defmodule Compux.Protocol do
   # There is no "desktop" window id: the desktop is the ABSENCE of a target, which
   # is the display-level path this protocol has always had. A second spelling for
   # it would be a second code path for one behaviour.
+  #
+  # v13: the mode is named every time and never defaulted, because what may be done
+  # in somebody's window is decided where it is bound.
   defp validate_action("select_target", params) do
-    case Map.get(params, "window_id") do
-      id when is_integer(id) and id >= 0 ->
-        {:ok, %{"action" => "select_target", "window_id" => id}}
-
-      _other ->
-        {:error,
-         "select_target requires window_id: the non-negative integer id a windows " <>
-           "listing gave the window"}
+    with {:ok, id} <- window_id(params),
+         {:ok, mode} <- target_mode(params, :required) do
+      {:ok, %{"action" => "select_target", "window_id" => id, "mode" => mode}}
     end
   end
 
@@ -724,9 +750,17 @@ defmodule Compux.Protocol do
   # as a `region` in that display's screenshot space — so a caller can crop to the
   # window it cares about instead of reading it out of a downscaled full screen.
   # Read-only, and takes no region itself (it is what PRODUCES regions).
+  #
+  # v13: a listing for a semantic binding reads the window server alone. It names no
+  # display and hands out no region, so a display beside it is refused, not dropped.
   defp validate_action("windows", params) do
-    with {:ok, display} <- opt_display(params) do
-      {:ok, put_display(%{"action" => "windows"}, display)}
+    with {:ok, display} <- opt_display(params),
+         {:ok, mode} <- target_mode(params, :optional) do
+      if mode == "semantic" and display != nil do
+        {:error, "a semantic windows listing names no display: it lists every display's windows"}
+      else
+        {:ok, %{"action" => "windows"} |> put_display(display) |> maybe_put("mode", mode)}
+      end
     end
   end
 
@@ -1100,6 +1134,38 @@ defmodule Compux.Protocol do
 
       _other ->
         {:error, "modifiers must be a list of strings"}
+    end
+  end
+
+  defp window_id(params) do
+    case Map.get(params, "window_id") do
+      id when is_integer(id) and id >= 0 ->
+        {:ok, id}
+
+      _other ->
+        {:error,
+         "select_target requires window_id: the non-negative integer id a windows " <>
+           "listing gave the window"}
+    end
+  end
+
+  # v13: the mode a window is bound in, or listed for. Any value but the two is
+  # refused rather than read as either.
+  defp target_mode(params, need) do
+    case {Map.get(params, "mode"), need} do
+      {mode, _need} when mode in @target_modes ->
+        {:ok, mode}
+
+      {nil, :optional} ->
+        {:ok, nil}
+
+      {nil, :required} ->
+        {:error,
+         ~s|select_target requires mode: "semantic" to work in the window by its controls | <>
+           ~s|alone, or "visual" to work in its pixels too|}
+
+      {other, _need} ->
+        {:error, ~s|mode must be "semantic" or "visual", not #{inspect(other)}|}
     end
   end
 

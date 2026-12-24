@@ -85,4 +85,62 @@ defmodule Compux.Protocol13Test do
       assert Protocol.app_identity(row(long)) == {:ok, long}
     end
   end
+
+  # Protocol 13 binds a window in one of two modes (PROTOCOL.md §10.2), named at
+  # every selection and never defaulted: what may be done in somebody's window is
+  # decided where it is bound.
+  describe "binding modes" do
+    test "select_target names one of the two modes, and nothing reads another" do
+      for mode <- ~w(semantic visual) do
+        params = %{"action" => "select_target", "window_id" => 20, "mode" => mode}
+
+        assert Protocol.validate(params) ==
+                 {:ok, %{"action" => "select_target", "window_id" => 20, "mode" => mode}}
+      end
+
+      assert {:error, reason} =
+               Protocol.validate(%{"action" => "select_target", "window_id" => 20})
+
+      assert reason =~ "requires mode"
+
+      for bad <- ["pixels", "Semantic", :semantic, true] do
+        params = %{"action" => "select_target", "window_id" => 20, "mode" => bad}
+        assert {:error, reason} = Protocol.validate(params), inspect(bad)
+        assert reason =~ "mode"
+      end
+    end
+
+    test "windows may name the mode it lists for, and a semantic listing no display" do
+      assert Protocol.validate(%{"action" => "windows", "mode" => "semantic"}) ==
+               {:ok, %{"action" => "windows", "mode" => "semantic"}}
+
+      assert Protocol.validate(%{"action" => "windows", "mode" => "visual", "display" => 1}) ==
+               {:ok, %{"action" => "windows", "mode" => "visual", "display" => 1}}
+
+      assert {:error, reason} =
+               Protocol.validate(%{"action" => "windows", "mode" => "semantic", "display" => 1})
+
+      assert reason =~ "display"
+
+      assert {:error, reason} = Protocol.validate(%{"action" => "windows", "mode" => "pixels"})
+      assert reason =~ "mode"
+    end
+
+    test "a semantic binding's refusals are named with the rest" do
+      for code <- ~w(visual_binding_required semantic_binding_unavailable) do
+        assert code in Protocol.refusals(), code
+      end
+    end
+
+    test "mode/1 reads the mode a selection says it bound" do
+      assert Protocol.mode(%{"target_id" => "t1", "mode" => "semantic"}) == {:ok, :semantic}
+      assert Protocol.mode(%{"target_id" => "t1", "mode" => "visual"}) == {:ok, :visual}
+
+      assert {:error, reason} = Protocol.mode(%{"target_id" => "t1", "mode" => "pixels"})
+      assert reason =~ "mode"
+
+      assert {:error, reason} = Protocol.mode(%{"target_id" => "t1"})
+      assert reason =~ "protocol-13"
+    end
+  end
 end
