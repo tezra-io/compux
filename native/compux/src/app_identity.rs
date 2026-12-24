@@ -19,10 +19,9 @@
 //! **Nothing is kept.** A pid is reused, so every request that reports an
 //! identity reads it again.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,10 +36,10 @@ use crate::gate::{Gate, Refusal, CHECKPOINT_MS};
 /// rather than holding the reply.
 const READ_BUDGET_MS: u64 = 500;
 
-/// The most reads running at once, across every request. A stuck read keeps its
-/// thread until the OS lets it go, so this is what keeps a process whose reads
-/// never return from costing a thread per request. A process that finds the cap
-/// reached is reported with no identity, unread.
+/// The most reads running at once, across every request. A process is read by
+/// one read at a time, so a stuck process holds one thread however many requests
+/// list it; this cap is what holds when many processes are stuck at once. A
+/// process that finds the cap reached is reported with no identity, unread.
 const MAX_RUNNING_READS: usize = 64;
 
 /// The longest bundle or team id taken, in bytes.
@@ -115,8 +114,9 @@ pub trait Signatures: Send + Sync {
 pub struct Reader {
     signatures: Arc<dyn Signatures>,
     budget: Duration,
-    /// Reads still running, across every request, a stuck one among them.
-    running: Arc<AtomicUsize>,
+    /// The processes whose read is still running, across every request, a stuck
+    /// one among them.
+    reading: Arc<Mutex<HashSet<i32>>>,
 }
 
 impl Reader {
@@ -129,7 +129,7 @@ impl Reader {
         Reader {
             signatures,
             budget,
-            running: Arc::new(AtomicUsize::new(0)),
+            reading: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -145,8 +145,9 @@ impl Reader {
 
     /// Each distinct process's identity, read once, all at the same time. A
     /// process whose read has not answered within the budget, or by the request's
-    /// `cutoff_ms` (on the gate's clock), or that found [`MAX_RUNNING_READS`]
-    /// reads running, has none. A Stop ends the wait: `Err(Cancelled)`.
+    /// `cutoff_ms` (on the gate's clock), has none; so has one whose earlier read
+    /// is still running, or that found [`MAX_RUNNING_READS`] reads running, and
+    /// it is not read again. A Stop ends the wait: `Err(Cancelled)`.
     pub fn each(
         &self,
         pids: impl IntoIterator<Item = i32>,
@@ -188,31 +189,74 @@ impl Reader {
     }
 
     fn start(&self, pid: i32, answers: &Sender<(i32, Option<AppIdentity>)>) {
-        if self.running.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING_READS {
-            self.running.fetch_sub(1, Ordering::SeqCst);
+        let Some(running) = Running::take(pid, &self.reading, answers) else {
             return;
-        }
-
-        let (signatures, running, answers) = (
-            self.signatures.clone(),
-            self.running.clone(),
-            answers.clone(),
-        );
+        };
+        let signatures = self.signatures.clone();
         let spawned = thread::Builder::new()
             .name("compux-identity".to_string())
             .spawn(move || {
-                let identity = signatures.identity(pid);
-                running.fetch_sub(1, Ordering::SeqCst);
-                // The receiver is gone only once the request stopped waiting, and
-                // then this window was already reported with no identity.
-                let _ = answers.send((pid, identity));
+                let identity = signatures.identity(running.pid);
+                running.answer(identity);
             });
 
+        // The read that would not start is dropped with its place.
         if let Err(error) = spawned {
-            self.running.fetch_sub(1, Ordering::SeqCst);
             eprintln!("compux: identity: the read of process {pid} would not start: {error}");
         }
     }
+}
+
+/// One process's read while it runs: its place among the reads running, given
+/// back however the read ends, a panic included.
+struct Running {
+    pid: i32,
+    reading: Arc<Mutex<HashSet<i32>>>,
+    answers: Sender<(i32, Option<AppIdentity>)>,
+}
+
+impl Running {
+    /// A place for a read of `pid`, or none: a read of it is already running, or
+    /// [`MAX_RUNNING_READS`] are.
+    fn take(
+        pid: i32,
+        reading: &Arc<Mutex<HashSet<i32>>>,
+        answers: &Sender<(i32, Option<AppIdentity>)>,
+    ) -> Option<Running> {
+        let mut held = locked(reading);
+        if held.len() >= MAX_RUNNING_READS || !held.insert(pid) {
+            return None;
+        }
+        Some(Running {
+            pid,
+            reading: reading.clone(),
+            answers: answers.clone(),
+        })
+    }
+
+    /// Give the place back, then answer: a request that has this answer can read
+    /// the process again.
+    fn answer(self, identity: Option<AppIdentity>) {
+        let (pid, answers) = (self.pid, self.answers.clone());
+        drop(self);
+        // The receiver is gone only once the request stopped waiting, and then
+        // this window was already reported with no identity.
+        let _ = answers.send((pid, identity));
+    }
+}
+
+impl Drop for Running {
+    // Before the fields drop, so the place is free by the time the channel says
+    // this read is over, even when it panicked.
+    fn drop(&mut self) {
+        locked(&self.reading).remove(&self.pid);
+    }
+}
+
+// Nothing panics while holding it (an insert or a remove), so a poisoned set is
+// still the right set.
+fn locked(reading: &Mutex<HashSet<i32>>) -> MutexGuard<'_, HashSet<i32>> {
+    reading.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // --- macOS --------------------------------------------------------------------
@@ -409,11 +453,13 @@ impl Signatures for Unproven {
 // --- the scripted signatures (tests only) -------------------------------------
 
 /// Signatures a test writes down: an answer per process, processes whose read
-/// does not return until the test lets it, and every process asked.
+/// does not return until the test lets it, processes whose read panics, and every
+/// process asked.
 #[cfg(test)]
 pub struct Scripted {
     answers: HashMap<i32, AppIdentity>,
     stuck: Vec<i32>,
+    panicking: Vec<i32>,
     released: std::sync::Mutex<bool>,
     release: std::sync::Condvar,
     asked: std::sync::Mutex<Vec<i32>>,
@@ -423,14 +469,28 @@ pub struct Scripted {
 impl Scripted {
     /// Each listed process answers its identity; any other answers none.
     pub fn new(answers: Vec<(i32, AppIdentity)>) -> Arc<Scripted> {
-        Scripted::stuck_on(answers, Vec::new())
+        Scripted::with(answers, Vec::new(), Vec::new())
     }
 
     /// The same, with the reads of `stuck` waiting until [`Scripted::release`].
     pub fn stuck_on(answers: Vec<(i32, AppIdentity)>, stuck: Vec<i32>) -> Arc<Scripted> {
+        Scripted::with(answers, stuck, Vec::new())
+    }
+
+    /// The same, with the reads of `panicking` panicking.
+    pub fn panics_on(answers: Vec<(i32, AppIdentity)>, panicking: Vec<i32>) -> Arc<Scripted> {
+        Scripted::with(answers, Vec::new(), panicking)
+    }
+
+    fn with(
+        answers: Vec<(i32, AppIdentity)>,
+        stuck: Vec<i32>,
+        panicking: Vec<i32>,
+    ) -> Arc<Scripted> {
         Arc::new(Scripted {
             answers: answers.into_iter().collect(),
             stuck,
+            panicking,
             released: std::sync::Mutex::new(false),
             release: std::sync::Condvar::new(),
             asked: std::sync::Mutex::new(Vec::new()),
@@ -456,6 +516,9 @@ impl Signatures for Scripted {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(pid);
+        if self.panicking.contains(&pid) {
+            panic!("the scripted read of process {pid} panics");
+        }
         if self.stuck.contains(&pid) {
             let released = self.released.lock().unwrap_or_else(|e| e.into_inner());
             let _released = self
@@ -569,18 +632,65 @@ mod tests {
         scripted.release();
     }
 
-    // Stuck reads keep their threads, so they are capped: past the cap a process is
-    // reported with no identity, and nothing is asked of the OS for it.
+    // A process whose read never returns is read once while that read runs: every
+    // later request answers it with no identity and starts nothing, so however many
+    // requests list it, the other processes are still read.
     #[test]
-    fn stuck_reads_hold_at_most_the_cap_and_a_read_past_it_is_never_started() {
+    fn a_stuck_process_is_read_once_and_never_costs_another_its_identity() {
         let scripted = Scripted::stuck_on(vec![(8, signed("com.example.fine"))], vec![7]);
-        let reader = Reader::within(scripted.clone(), STUCK);
+        let reader = Reader::within(scripted.clone(), ARRIVAL);
+        let gate = gate();
+
+        for _ in 0..=MAX_RUNNING_READS {
+            assert_eq!(reader.one(7, &gate, Some(gate.now_ms() + 20)), Ok(None));
+        }
+        assert_eq!(
+            reader.one(8, &gate, None),
+            Ok(Some(signed("com.example.fine")))
+        );
+        let sevens = scripted.asked().iter().filter(|pid| **pid == 7).count();
+        assert_eq!(sevens, 1, "{:?}", scripted.asked());
+
+        scripted.release();
+    }
+
+    // A read that panics gives its place back as it unwinds, so panics never fill
+    // the reads running.
+    #[test]
+    fn a_read_that_panics_gives_its_place_back() {
+        let scripted = Scripted::panics_on(vec![(8, signed("com.example.fine"))], vec![9]);
+        let reader = Reader::within(scripted.clone(), ARRIVAL);
+        let gate = gate();
 
         for _ in 0..MAX_RUNNING_READS {
-            assert_eq!(reader.one(7, &gate(), None), Ok(None));
+            assert_eq!(reader.one(9, &gate, None), Ok(None));
         }
-        assert_eq!(reader.one(8, &gate(), None), Ok(None), "the cap is reached");
-        assert!(!scripted.asked().contains(&8), "{:?}", scripted.asked());
+        assert_eq!(
+            reader.one(8, &gate, None),
+            Ok(Some(signed("com.example.fine")))
+        );
+        assert_eq!(scripted.asked().len(), MAX_RUNNING_READS + 1);
+    }
+
+    // Stuck reads keep their threads, so as many stuck processes as the cap hold
+    // every place: past it a process is reported with no identity, and nothing is
+    // asked of the OS for it.
+    #[test]
+    fn stuck_reads_hold_at_most_the_cap_and_a_read_past_it_is_never_started() {
+        let stuck: Vec<i32> = (1..=MAX_RUNNING_READS as i32).collect();
+        let scripted = Scripted::stuck_on(vec![(100, signed("com.example.fine"))], stuck.clone());
+        let reader = Reader::within(scripted.clone(), STUCK);
+
+        let identities = reader
+            .each(stuck, &gate(), None)
+            .expect("nothing stopped it");
+        assert!(identities.values().all(Option::is_none));
+        assert_eq!(
+            reader.one(100, &gate(), None),
+            Ok(None),
+            "the cap is reached"
+        );
+        assert!(!scripted.asked().contains(&100), "{:?}", scripted.asked());
 
         scripted.release();
     }
