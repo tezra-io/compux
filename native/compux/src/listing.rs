@@ -57,15 +57,20 @@ pub fn published(
 /// synthesises one; a node placed outside the view is dropped, which releases its
 /// reference. What a kept node sits inside is re-pointed at the nearest kept node
 /// it was inside.
+///
+/// A view with no pixels (a semantic binding's, or a session's that places
+/// nothing) places no node: each is kept with no point, never dropped as outside
+/// a rectangle that has nothing in it.
 pub fn in_view(nodes: Vec<tree::Node>, geom: &Geometry, region: &Region) -> (Vec<ViewNode>, usize) {
     let mut kept: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
     let mut unders: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
     let mut placed = Vec::new();
     let mut hidden = 0;
+    let pictured = geom.phys_w > 0;
 
     for mut node in nodes {
         unders.push(node.under);
-        let point = node.frame.map(|frame| {
+        let point = node.frame.filter(|_frame| pictured).map(|frame| {
             let (centre_x, centre_y) = frame.centre();
             to_sent(geom, region, centre_x, centre_y)
         });

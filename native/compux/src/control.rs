@@ -262,6 +262,7 @@ mod tests {
             check: wire::Check::None,
             target_id: None,
             until: None,
+            mode: None,
         };
         gate.admit(&running).unwrap();
 
@@ -431,6 +432,7 @@ mod tests {
             check: wire::Check::None,
             target_id: None,
             until: None,
+            mode: None,
         };
         gate.admit(&request).unwrap();
 

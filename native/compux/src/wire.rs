@@ -334,6 +334,11 @@ pub struct Request {
     /// `until` of an action's semantic check. Checked in `parse`. Boxed: most
     /// requests carry none, and every frame is moved through a channel.
     pub until: Option<Box<Until>>,
+    /// The mode a window is bound in, or listed for (protocol 13). Required of
+    /// `select_target`, optional on `windows`, and refused everywhere else: a
+    /// request on a bound window is held to the mode it was bound in, and naming
+    /// one there would read as a switch that does not happen. Decided in `parse`.
+    pub mode: Option<Mode>,
 }
 
 /// What an action is asked to show for itself afterwards.
@@ -359,6 +364,39 @@ impl Check {
             Check::Image => "image",
             Check::Semantic => "semantic",
             Check::None => "none",
+        }
+    }
+}
+
+/// What a bound window is worked in through (protocol 13), named by the caller at
+/// `select_target` and fixed for the binding's life: moving from one to the other
+/// is a new binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Its controls alone: no picture of the window, no coordinates in it, and
+    /// nothing the person's pointer or keys are moved for.
+    Semantic,
+    /// Its pixels too, as protocol 11 bound a window.
+    Visual,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Semantic => "semantic",
+            Mode::Visual => "visual",
+        }
+    }
+
+    /// The mode a `mode` field names. Any value but the two is refused rather than
+    /// read as either.
+    pub fn read(named: &Value) -> Result<Mode, String> {
+        match named.as_str() {
+            Some("semantic") => Ok(Mode::Semantic),
+            Some("visual") => Ok(Mode::Visual),
+            _ => Err(format!(
+                "mode is \"semantic\" or \"visual\"; {named} is neither"
+            )),
         }
     }
 }
@@ -606,7 +644,8 @@ fn parse_request(value: &Value) -> Result<Inbound, ParseFailure> {
 
 /// A request whose id and action were read, checked field by field in the order
 /// its refusals are reported: fields it may not carry, its addressing, its bound
-/// window, then its check and the condition it waits on.
+/// window, its check and the condition it waits on, then the mode a window is
+/// bound in.
 fn checked_request(value: &Value, request_id: String, action: String) -> Result<Request, Refused> {
     refused_fields(value)?;
     let (observation_id, element_ref) = addressing(value, &action)?;
@@ -616,6 +655,7 @@ fn checked_request(value: &Value, request_id: String, action: String) -> Result<
     let (check, until) = evidence(value, &action, addressed).and_then(|(check, until)| {
         waited_on(value, &action, observation_id.is_some()).map(|waited| (check, waited.or(until)))
     })?;
+    let mode = binding_mode(value, &action)?;
 
     Ok(Request {
         request_id,
@@ -625,6 +665,7 @@ fn checked_request(value: &Value, request_id: String, action: String) -> Result<
         check,
         target_id,
         until,
+        mode,
         sidecar_generation: value
             .get("sidecar_generation")
             .and_then(Value::as_str)
@@ -672,6 +713,36 @@ fn binding(value: &Value, action: &str) -> Result<Option<String>, String> {
             "{action} takes no target_id: it does not act inside one window"
         )),
         Some(id) => Ok(Some(id)),
+    }
+}
+
+/// The mode a request binds a window in, or lists windows for (protocol 13).
+/// `select_target` must name one, because what may be done in somebody's window is
+/// decided where it is bound and never by a default; `windows` may, and lists for
+/// a visual binding where it does not.
+fn binding_mode(value: &Value, action: &str) -> Result<Option<Mode>, Refused> {
+    let named = value
+        .get("mode")
+        .map(Mode::read)
+        .transpose()
+        .map_err(|detail| ("invalid_argument", detail))?;
+
+    match (action, named) {
+        ("select_target", None) => Err((
+            "invalid_argument",
+            "select_target needs mode: \"semantic\" to work in the window by its controls \
+             alone, or \"visual\" to work in its pixels too"
+                .to_string(),
+        )),
+        ("select_target" | "windows", named) => Ok(named),
+        (_, None) => Ok(None),
+        (_, Some(_)) => Err((
+            "unknown_field",
+            format!(
+                "{action} takes no mode: a window is bound in one at select_target, and every \
+                 request that names it is held to that one"
+            ),
+        )),
     }
 }
 
@@ -1238,6 +1309,9 @@ pub struct Receipt {
     /// What was open once the action ran. `None` is "not looked", never "nothing
     /// open": an action that sent nothing, or a build with no accessibility API.
     pub surfaces: Option<Surfaces>,
+    /// The mode of the binding the action named (protocol 13). `None` for an
+    /// action that names no bound window, or names one this helper does not hold.
+    pub target_mode: Option<Mode>,
 }
 
 impl Receipt {
@@ -1274,6 +1348,7 @@ impl Receipt {
             check: checked,
             state: None,
             surfaces: None,
+            target_mode: None,
         }
     }
 
@@ -1308,6 +1383,12 @@ impl Receipt {
     pub fn reported(mut self, state: Option<StateChange>, surfaces: Option<Surfaces>) -> Receipt {
         self.state = state;
         self.surfaces = surfaces;
+        self
+    }
+
+    /// The mode of the binding the action named (protocol 13).
+    pub fn bound(mut self, mode: Option<Mode>) -> Receipt {
+        self.target_mode = mode;
         self
     }
 
@@ -1349,6 +1430,9 @@ impl Receipt {
                 if let Some(truncated) = surfaces.truncated {
                     object.insert("surfaces_truncated".to_string(), json!(truncated));
                 }
+            }
+            if let Some(mode) = self.target_mode {
+                object.insert("target_mode".to_string(), json!(mode.as_str()));
             }
         }
 
@@ -1743,6 +1827,60 @@ mod tests {
             assert!(!takes_a_check(action), "{action}");
             assert!(!takes_a_target(action), "{action}");
         }
+    }
+
+    // Protocol 13: what may be done in somebody's window is decided where it is
+    // bound, so `select_target` names its mode every time, and nothing reads a
+    // missing or unknown one as either. `windows` may name one; nothing else may,
+    // since a request on a bound window is held to the mode it was bound in.
+    #[test]
+    fn a_binding_names_its_mode_and_nothing_else_does() {
+        for (mode, expected) in [("semantic", Mode::Semantic), ("visual", Mode::Visual)] {
+            for action in ["select_target", "windows"] {
+                let fields = format!(r#","window_id":20,"mode":"{mode}""#);
+                let Ok(Inbound::Request(request)) = parse(&line(action, &fields)) else {
+                    panic!("{action} takes mode {mode}");
+                };
+                assert_eq!(request.mode, Some(expected), "{action}");
+            }
+        }
+
+        let unnamed = parse(&line("select_target", r#","window_id":20"#))
+            .expect_err("a binding with no mode");
+        assert_eq!(unnamed.error, "invalid_argument");
+        assert!(unnamed.detail.contains("needs mode"), "{}", unnamed.detail);
+        let Ok(Inbound::Request(listing)) = parse(&line("windows", "")) else {
+            panic!("a listing needs no mode");
+        };
+        assert_eq!(listing.mode, None);
+
+        for unknown in [r#""pixels""#, r#""Semantic""#, "true", "null"] {
+            let fields = format!(r#","window_id":20,"mode":{unknown}"#);
+            let refused = parse(&line("select_target", &fields)).expect_err(unknown);
+            assert_eq!(refused.error, "invalid_argument", "{unknown}");
+            assert!(refused.detail.contains("neither"), "{}", refused.detail);
+        }
+
+        for action in ["elements", "screenshot", "key", "release_target"] {
+            let refused = parse(&line(action, r#","mode":"semantic""#)).expect_err(action);
+            assert_eq!(refused.error, "unknown_field", "{action}");
+            assert!(refused.detail.contains("mode"), "{}", refused.detail);
+        }
+    }
+
+    // The receipt of an action on a bound window says which mode it was bound in,
+    // and the receipt of one that names none says nothing of a mode.
+    #[test]
+    fn a_receipt_names_the_mode_of_the_binding_it_acted_in() {
+        for mode in [Mode::Semantic, Mode::Visual] {
+            let receipt = Receipt::derive(true, true, None, Timings::default()).bound(Some(mode));
+            let frame = response(&envelope(), "r1", json!({"ok": true}), Some(receipt));
+            assert_eq!(frame["receipt"]["target_mode"], json!(mode.as_str()));
+        }
+
+        let display = Receipt::derive(true, true, None, Timings::default()).bound(None);
+        let frame = response(&envelope(), "r1", json!({"ok": true}), Some(display));
+        assert!(frame["receipt"].get("target_mode").is_none(), "{frame}");
     }
 
     #[test]

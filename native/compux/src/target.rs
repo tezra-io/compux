@@ -17,6 +17,15 @@
 //!     that the person keeps working where they were;
 //!   * **the person can see it happening.** No ready indicator, no target mutation.
 //!
+//! A binding is made in one of two modes and keeps it (protocol 13). A **visual**
+//! one is all four, with a stream of the window's frames. A **semantic** one has no
+//! picture of its window — no stream is started for it, ever — so the first and the
+//! last are its whole promise, and it proves the first without a frame: its process
+//! by start time, its window listed for that process and on screen, and the
+//! accessibility window it was bound to still answering. Where a platform proves a
+//! window is the one bound only through its frames (X11), no semantic binding is
+//! made at all.
+//!
 //! Everything above the two platform seams — the window server and the frames — is
 //! a pure function or a test against a recording implementation, so every rule here
 //! is proved on a machine with no display session.
@@ -121,13 +130,8 @@ pub struct Target {
     /// The application's on-screen windows at the moment of selection. Anything of
     /// its own that appears later is a child, and is reported.
     pub siblings: Vec<u32>,
-    /// The display the window was on when it was bound, and what the OS said about
-    /// it — recorded so a target observation carries the same display facts every
-    /// other observation does.
-    pub display_id: u32,
-    pub facts: MonitorFacts,
-    /// The frames, and the fence an after-action look is held to.
-    pub frames: Rc<TargetFrames>,
+    /// What the window is worked in through, chosen at selection and fixed.
+    pub sight: Sight,
     /// The badge. `None` only between a child exiting and the one restart.
     pub indicator: Option<indicator::Supervisor>,
     /// How many times the badge has been restarted for THIS target. One, then the
@@ -145,14 +149,63 @@ impl Target {
     }
 }
 
-/// The bound window as ONE request sees it: checked alive, its transform built from
-/// the newest frame, and the facts an observation of it records.
+/// What a binding works in its window through (protocol 13).
+pub enum Sight {
+    /// Its controls alone. No stream was started for it, and nothing it serves
+    /// ever starts one.
+    Semantic,
+    /// Its pixels too.
+    Visual(Picture),
+}
+
+impl Sight {
+    pub fn mode(&self) -> wire::Mode {
+        match self {
+            Sight::Semantic => wire::Mode::Semantic,
+            Sight::Visual(_) => wire::Mode::Visual,
+        }
+    }
+}
+
+/// What a visual binding sees its window through.
+pub struct Picture {
+    /// The display the window was on when it was bound, and what the OS said about
+    /// it — recorded so a target observation carries the same display facts every
+    /// other observation does.
+    pub display_id: u32,
+    pub facts: MonitorFacts,
+    /// The frames, and the fence an after-action look is held to.
+    pub frames: Rc<TargetFrames>,
+}
+
+/// The bound window as ONE request sees it: proved still the window that was bound
+/// and, for a visual binding, the picture the request is held to.
+#[derive(Debug)]
+pub enum Live {
+    /// A semantic binding, proved, with nothing to look at.
+    Semantic,
+    Visual(Seen),
+}
+
+impl Live {
+    /// The picture this request is held to. A semantic binding has none, and what
+    /// needs one is refused by name.
+    pub fn seen(&self) -> Result<&Seen, Failure> {
+        match self {
+            Live::Visual(seen) => Ok(seen),
+            Live::Semantic => Err(no_picture()),
+        }
+    }
+}
+
+/// A visual binding's window as one request sees it: its transform built from the
+/// newest frame, and the facts an observation of it records.
 ///
 /// Built once per request and used throughout, so every part of one action — where
 /// it aims, what its check covers, what its observation records — agrees about where
 /// the window was.
 #[derive(Debug)]
-pub struct Live {
+pub struct Seen {
     pub window_id: u32,
     pub geometry: Geometry,
     pub display_id: u32,
@@ -282,15 +335,15 @@ fn mismatch(detail: String) -> Failure {
 /// caught, and so is one that moved to a display of another backing scale. A
 /// difference in any of them means a coordinate read in that image maps somewhere
 /// nobody chose, so the action is refused before anything is dispatched.
-pub fn unmoved(observation: &Observation, live: &Live) -> Result<(), Failure> {
-    let (was, now) = (&observation.geometry, &live.geometry);
+pub fn unmoved(observation: &Observation, seen: &Seen) -> Result<(), Failure> {
+    let (was, now) = (&observation.geometry, &seen.geometry);
 
     let same = near(was.origin_x, now.origin_x)
         && near(was.origin_y, now.origin_y)
         && near(was.logical_w, now.logical_w)
         && near(was.logical_h, now.logical_h)
         && near(was.scale_factor, now.scale_factor)
-        && observation.display_id == live.display_id;
+        && observation.display_id == seen.display_id;
 
     if same {
         Ok(())
@@ -394,6 +447,39 @@ pub fn as_failure(error: FrameError) -> Failure {
     Failure::new(error.code(), error.detail())
 }
 
+/// A semantic binding's frames: it has none. A look through one is refused by
+/// name, never served from the display, so nothing reached through a semantic
+/// binding ever captures, whatever asked.
+pub struct Pictureless;
+
+impl Frames for Pictureless {
+    fn capture(&self, _display_id: u32) -> Result<image::RgbaImage, Failure> {
+        Err(no_picture())
+    }
+}
+
+fn no_picture() -> Failure {
+    Failure::new(
+        "visual_binding_required",
+        "the window is bound semantic, so there is no picture of it to look at or aim in"
+            .to_string(),
+    )
+}
+
+/// A request that names a semantic binding and needs what it does not have: a
+/// picture of the window, a point in one, or the person's own pointer and keys.
+pub fn pictureless(target: &Target, need: &str) -> Failure {
+    Failure::new(
+        "visual_binding_required",
+        format!(
+            "{need} needs a picture of the window or the person's pointer and keys, and {} — {} \
+             is bound semantic: work by control (`elements` and the verbs on a reference), or \
+             select it again with mode visual",
+            target.app, target.title
+        ),
+    )
+}
+
 // --- selection ----------------------------------------------------------------
 
 /// Everything `select_target` needs that this module does not own.
@@ -406,14 +492,18 @@ pub struct Selecting<'a> {
     pub cutoff_ms: Option<u64>,
     pub launcher: &'a Arc<dyn indicator::Launcher>,
     pub emitter: &'a crate::capture::Emitter,
-    /// A fresh stream for this binding. Given rather than made here so a test can
-    /// bind a window with no window server and no ScreenCaptureKit.
+}
+
+/// What a visual selection captures its window with: a fresh stream, and the
+/// display the window is on. Given rather than made here so a test can bind a
+/// window with no window server and no ScreenCaptureKit.
+pub struct Capturing {
     pub stream: Rc<dyn WindowFrames>,
     pub display_id: u32,
     pub facts: MonitorFacts,
 }
 
-/// What a selection produced: the binding, the first picture of it, and the
+/// What a visual selection produced: the binding, the first picture of it, and the
 /// mapping that picture's coordinates are read through.
 ///
 /// The three travel together because they are one fact — the geometry is measured
@@ -425,7 +515,7 @@ pub struct Selected {
     pub geometry: Geometry,
 }
 
-/// Bind one window and answer what was bound.
+/// Bind one window to work in through its pixels, and answer what was bound.
 ///
 /// Order matters, and it is the order in which a failure costs least: the window
 /// first (a window that is not there binds nothing), then the stream (a capture
@@ -433,12 +523,13 @@ pub struct Selected {
 /// of the process the binding holds (one that quit meanwhile binds nothing), then
 /// the badge (no badge, no working in somebody's window), and the accessibility
 /// window last, because it is the one part a target is still useful without.
-pub fn select(
+pub fn select_visual(
     window_id: u32,
     generation: u64,
     id: String,
     gate: &Gate,
     selecting: Selecting<'_>,
+    capturing: Capturing,
 ) -> Result<Selected, Failure> {
     let found = found(window_id, selecting.windows, selecting.ax)?;
     let window = &found.window;
@@ -447,47 +538,118 @@ pub fn select(
     // of the display it is on — because that is the unit `SCStreamConfiguration`
     // documents and the window's own frame is in points. It is a request and
     // nothing downstream trusts it: `transform` measures what really arrived.
-    selecting
+    capturing
         .stream
         .start(StreamWindow {
             id: window_id,
-            width: surface_pixels(window.bounds.w, selecting.facts.scale_factor),
-            height: surface_pixels(window.bounds.h, selecting.facts.scale_factor),
+            width: surface_pixels(window.bounds.w, capturing.facts.scale_factor),
+            height: surface_pixels(window.bounds.h, capturing.facts.scale_factor),
             pid: window.pid,
         })
         .map_err(as_failure)?;
 
-    let frames = Rc::new(TargetFrames::new(selecting.stream.clone(), gate.clock()));
+    let frames = Rc::new(TargetFrames::new(capturing.stream, gate.clock()));
     let first = first_frame(&frames, gate)?;
     let geometry = transform(&first, &window.bounds)?;
 
     let identity = identity_of(&found, gate, &selecting)?;
     let (ax_binding, ax_window) = bind_accessibility(selecting.ax, window);
-    let indicator = badge(window, gate, &selecting)?;
-
-    let target = Target {
-        id,
-        generation,
-        window_id,
-        pid: window.pid,
-        started_at: found.started_at,
-        app: window.app.clone(),
-        title: window.title.clone(),
+    let held = Held {
         identity,
         ax_binding,
         ax_window,
-        siblings: window_server::ids_of(&found.listed, window.pid),
-        display_id: selecting.display_id,
-        facts: selecting.facts,
-        frames,
-        indicator: Some(indicator),
-        restarts: 0,
     };
+    let picture = Picture {
+        display_id: capturing.display_id,
+        facts: capturing.facts,
+        frames,
+    };
+    let target = bind(
+        found,
+        held,
+        Sight::Visual(picture),
+        (generation, id),
+        gate,
+        &selecting,
+    )?;
 
     Ok(Selected {
         target,
         first,
         geometry,
+    })
+}
+
+/// Bind one window to work in by its controls alone, and answer what was bound.
+///
+/// Every proof a visual binding makes of whose window it is, and none of its
+/// pictures: nothing is captured, no stream is started, and nothing is measured,
+/// so what is bound has no coordinates at all. Its accessibility window is the
+/// whole of it here rather than the part it can do without, so a window none of
+/// the application's accessibility windows can be matched to is refused before
+/// the badge goes up.
+pub fn select_semantic(
+    window_id: u32,
+    generation: u64,
+    id: String,
+    gate: &Gate,
+    selecting: Selecting<'_>,
+) -> Result<Target, Failure> {
+    let found = found(window_id, selecting.windows, selecting.ax)?;
+    let identity = identity_of(&found, gate, &selecting)?;
+    let held = Held {
+        identity,
+        ax_binding: AxBinding::Bound,
+        ax_window: Some(accessible(selecting.ax, &found.window)?),
+    };
+
+    bind(
+        found,
+        held,
+        Sight::Semantic,
+        (generation, id),
+        gate,
+        &selecting,
+    )
+}
+
+/// What a binding holds of its process and its window, whatever it sees the window
+/// through: the identity the process proved, and the accessibility window.
+struct Held {
+    identity: Option<AppIdentity>,
+    ax_binding: AxBinding,
+    ax_window: Option<crate::ax::Retained>,
+}
+
+/// Where both modes end: the badge over the window, then the binding. `named` is
+/// the binding's generation and the id it is answered under.
+fn bind(
+    found: Found,
+    held: Held,
+    sight: Sight,
+    named: (u64, String),
+    gate: &Gate,
+    selecting: &Selecting<'_>,
+) -> Result<Target, Failure> {
+    let indicator = badge(&found.window, gate, selecting)?;
+    let (generation, id) = named;
+    let window = found.window;
+
+    Ok(Target {
+        id,
+        generation,
+        window_id: window.id,
+        pid: window.pid,
+        started_at: found.started_at,
+        siblings: window_server::ids_of(&found.listed, window.pid),
+        app: window.app,
+        title: window.title,
+        identity: held.identity,
+        ax_binding: held.ax_binding,
+        ax_window: held.ax_window,
+        sight,
+        indicator: Some(indicator),
+        restarts: 0,
     })
 }
 
@@ -699,6 +861,28 @@ fn bind_accessibility(
     }
 }
 
+/// The accessibility window a semantic binding is made through: exactly one of the
+/// application's, as above, or no binding. A semantic binding is nothing but its
+/// controls, so `ambiguous` and `unavailable` are both refused, each by name.
+fn accessible(
+    ax: &Rc<dyn crate::ax::Ax>,
+    window: &WindowFacts,
+) -> Result<crate::ax::Retained, Failure> {
+    match bind_accessibility(ax, window) {
+        (AxBinding::Bound, Some(bound)) => Ok(bound),
+        (binding, _none) => Err(Failure::new(
+            "ax_binding_unavailable",
+            format!(
+                "{} — {}: no one accessibility window of the application could be matched to it \
+                 ({}), so it cannot be worked in by its controls; select it with mode visual",
+                window.app,
+                window.title,
+                binding.as_str()
+            ),
+        )),
+    }
+}
+
 fn matches_window(
     ax: &Rc<dyn crate::ax::Ax>,
     handle: crate::ax::Handle,
@@ -746,17 +930,21 @@ pub fn tied(frame: crate::ax::Frame, family: &[WindowFacts], owned: &[u32]) -> b
 
 /// The methods this binding really offers. `ax` only where an accessibility window
 /// was bound: a caller that reads `ax` here and gets a refusal has been lied to.
-pub fn methods(binding: AxBinding) -> Vec<&'static str> {
-    match binding {
-        AxBinding::Bound => vec!["foreground_hid", "ax"],
-        _other => vec!["foreground_hid"],
+/// `foreground_hid` only on a visual binding: a semantic one never moves the
+/// person's pointer or keys.
+pub fn methods(mode: wire::Mode, binding: AxBinding) -> Vec<&'static str> {
+    match (mode, binding) {
+        (wire::Mode::Semantic, _bound) => vec!["ax"],
+        (wire::Mode::Visual, AxBinding::Bound) => vec!["foreground_hid", "ax"],
+        (wire::Mode::Visual, _other) => vec!["foreground_hid"],
     }
 }
 
-/// The reply `select_target` answers with, less the observation the caller's next
-/// coordinates are in — which the caller mints, because minting is the observation
-/// table's business.
+/// The reply `select_target` answers with, less the observation a visual binding's
+/// next coordinates are in — which the caller mints, because minting is the
+/// observation table's business.
 pub fn selected_payload(target: &Target) -> Value {
+    let mode = target.sight.mode();
     json!({
         "ok": true,
         "target_id": target.id,
@@ -765,7 +953,8 @@ pub fn selected_payload(target: &Target) -> Value {
         "app": target.app,
         "title": target.title,
         "identity": app_identity::wire(target.identity.as_ref()),
-        "methods": methods(target.ax_binding),
+        "mode": mode.as_str(),
+        "methods": methods(mode, target.ax_binding),
         "ax_binding": target.ax_binding.as_str(),
     })
 }
@@ -776,8 +965,9 @@ pub fn selected_payload(target: &Target) -> Value {
 ///
 /// Every check a target has, in the order a failure costs least: is it this
 /// helper's target at all, is the application still the one that was bound, is the
-/// window still listed and on screen, and only then the frame the transform is
-/// built from.
+/// window still listed and on screen, and only then what proves it is the exact
+/// window bound: a visual binding's newest frame, which the transform is built
+/// from, or a semantic binding's accessibility window.
 pub fn live(
     target: Option<&Target>,
     named: &str,
@@ -786,18 +976,64 @@ pub fn live(
 ) -> Result<Live, Failure> {
     let target = named_target(target, named)?;
     let window = still_there(target, windows, ax)?;
-    let frame = target.frames.newest().map_err(as_failure)?;
 
-    Ok(Live {
+    let Sight::Visual(picture) = &target.sight else {
+        return still_accessible(target, &window, ax).map(|()| Live::Semantic);
+    };
+    let frame = picture.frames.newest().map_err(as_failure)?;
+
+    Ok(Live::Visual(Seen {
         window_id: target.window_id,
         // The window server's bounds as of THIS request, which is what makes
         // `unmoved` a comparison of where the window was against where it is.
         geometry: transform(&frame, &window.bounds)?,
-        display_id: target.display_id,
-        facts: target.facts,
-        frames: target.frames.clone(),
+        display_id: picture.display_id,
+        facts: picture.facts,
+        frames: picture.frames.clone(),
         seq: frame.seq,
-    })
+    }))
+}
+
+/// What proves a semantic binding's window is the exact one bound, where a visual
+/// binding's stream ends with its window: the window listed under its id is still
+/// the bound process's, and the accessibility window the binding holds still
+/// answers. A closed window's accessibility element names nothing, whatever window
+/// has its id now.
+fn still_accessible(
+    target: &Target,
+    window: &WindowFacts,
+    ax: &Rc<dyn crate::ax::Ax>,
+) -> Result<(), Failure> {
+    let gone = |how: &str| {
+        Failure::new(
+            "target_unavailable",
+            format!(
+                "{} — {} {how}; take `windows` and select another",
+                target.app, target.title
+            ),
+        )
+    };
+    if window.pid != target.pid {
+        return Err(gone(
+            "is gone: its id names another application's window now",
+        ));
+    }
+
+    let unanswered = match ax.facts_without_actions(ax_root(target)?) {
+        Ok(_facts) => return Ok(()),
+        Err(crate::ax::Unread::Gone) => return Err(gone("was closed")),
+        Err(crate::ax::Unread::NoAnswer) => "did not answer in time",
+        Err(crate::ax::Unread::Refused) => "refused to answer",
+    };
+    Err(Failure::new(
+        "ax_binding_unavailable",
+        format!(
+            "the accessibility window {} — {} was bound through {unanswered}, so its controls \
+             cannot be reached: the Accessibility grant may have been withdrawn, or the \
+             application is not responding",
+            target.app, target.title
+        ),
+    ))
 }
 
 /// The target a request names: this helper's one binding, under that id.
@@ -953,14 +1189,14 @@ pub struct Restarting<'a> {
 }
 
 pub fn unobstructed(
-    live: &Live,
+    seen: &Seen,
     windows: &Arc<dyn Windows>,
     lx: i32,
     ly: i32,
 ) -> Result<(), Failure> {
     let listed = windows.list().map_err(unavailable)?;
     let covering =
-        window_server::obstruction_at(&listed, live.window_id, f64::from(lx), f64::from(ly))
+        window_server::obstruction_at(&listed, seen.window_id, f64::from(lx), f64::from(ly))
             .map_err(|_gone| {
                 Failure::new(
                     "target_unavailable",
@@ -984,7 +1220,7 @@ pub fn unobstructed(
     // A menu, a tooltip or a shell's own window is in no listing on X11, and
     // takes a click all the same.
     match windows
-        .unlisted_cover(live.window_id, lx, ly)
+        .unlisted_cover(seen.window_id, lx, ly)
         .map_err(unavailable)?
     {
         None => Ok(()),
@@ -1044,7 +1280,7 @@ pub fn front_is_target(target: &Target, windows: &Arc<dyn Windows>) -> Option<bo
 
 /// A window server that would not answer. Everything a target knows comes from it,
 /// so this is the target being unusable rather than an empty desktop.
-fn unavailable(reason: String) -> Failure {
+pub fn unavailable(reason: String) -> Failure {
     Failure::new(
         "target_unavailable",
         format!("the window server would not say what windows exist: {reason}"),
@@ -1124,11 +1360,11 @@ mod tests {
         ])
     }
 
-    fn live_at(bounds: Bounds, scale: f32) -> Live {
+    fn live_at(bounds: Bounds, scale: f32) -> Seen {
         let frames = FrameRecorder::new();
         frames.start(stream_window()).unwrap();
 
-        Live {
+        Seen {
             window_id: 20,
             geometry: transform(&frame(bounds.w, bounds.h, scale, 1), &bounds)
                 .expect("a frame of that window"),
@@ -1322,7 +1558,7 @@ mod tests {
         let windows: Arc<dyn Windows> = listed.clone();
         let target = bound_target(recorder.started_at());
 
-        let was = live(Some(&target), "t1", &windows, &ax).expect("bound and live");
+        let was = seen(live(Some(&target), "t1", &windows, &ax).expect("bound and live"));
         let observation = observation_of(&was);
 
         listed.change(20, |window| {
@@ -1330,7 +1566,7 @@ mod tests {
             window.bounds.y = 120.0;
         });
 
-        let now = live(Some(&target), "t1", &windows, &ax).expect("still bound");
+        let now = seen(live(Some(&target), "t1", &windows, &ax).expect("still bound"));
         assert_eq!(now.geometry.origin_x, 300.0);
         assert_eq!(
             unmoved(&observation, &now).expect_err("it moved").code,
@@ -1355,14 +1591,14 @@ mod tests {
         assert!(unmoved(&observation, &jittered).is_ok());
     }
 
-    fn observation_of(live: &Live) -> Observation {
+    fn observation_of(seen: &Seen) -> Observation {
         Observation {
             id: "7c1e-1".to_string(),
             kind: crate::observation::Kind::Image,
-            display_id: live.display_id,
-            facts: live.facts,
-            geometry: live.geometry,
-            region: crate::geometry::Region::full(&live.geometry),
+            display_id: seen.display_id,
+            facts: seen.facts,
+            geometry: seen.geometry,
+            region: crate::geometry::Region::full(&seen.geometry),
             sent_w: 100,
             sent_h: 50,
             captured_at_monotonic_ns: 0,
@@ -1462,7 +1698,7 @@ mod tests {
         let stream = FrameRecorder::new();
         stream.deliver_sized(1_000, Health::Live, 1600, 1200, 1600 * 4);
 
-        select(
+        select_visual(
             20,
             1,
             "t1".to_string(),
@@ -1474,6 +1710,8 @@ mod tests {
                 cutoff_ms: None,
                 launcher: &launcher,
                 emitter: &crate::capture::Emitter::capturing(),
+            },
+            Capturing {
                 stream,
                 display_id: 7,
                 facts: facts(),
@@ -1643,14 +1881,24 @@ mod tests {
             ax_binding: AxBinding::Unavailable,
             ax_window: None,
             siblings: vec![20],
-            display_id: 7,
-            facts: facts(),
-            frames: Rc::new(TargetFrames::new(
-                stream,
-                Arc::new(crate::gate::SystemClock::new()),
-            )),
+            sight: Sight::Visual(Picture {
+                display_id: 7,
+                facts: facts(),
+                frames: Rc::new(TargetFrames::new(
+                    stream,
+                    Arc::new(crate::gate::SystemClock::new()),
+                )),
+            }),
             indicator: None,
             restarts: 0,
+        }
+    }
+
+    /// A visual binding's window, as a request that took its picture sees it.
+    fn seen(live: Live) -> Seen {
+        match live {
+            Live::Visual(seen) => seen,
+            Live::Semantic => panic!("a visual binding answered no picture"),
         }
     }
 
@@ -1687,9 +1935,19 @@ mod tests {
 
     #[test]
     fn methods_offer_accessibility_only_where_a_window_was_bound() {
-        assert_eq!(methods(AxBinding::Bound), vec!["foreground_hid", "ax"]);
-        assert_eq!(methods(AxBinding::Ambiguous), vec!["foreground_hid"]);
-        assert_eq!(methods(AxBinding::Unavailable), vec!["foreground_hid"]);
+        let visual = wire::Mode::Visual;
+        assert_eq!(
+            methods(visual, AxBinding::Bound),
+            vec!["foreground_hid", "ax"]
+        );
+        assert_eq!(
+            methods(visual, AxBinding::Ambiguous),
+            vec!["foreground_hid"]
+        );
+        assert_eq!(
+            methods(visual, AxBinding::Unavailable),
+            vec!["foreground_hid"]
+        );
     }
 
     // Without a bound accessibility window there is nothing to walk from, and
@@ -1753,7 +2011,10 @@ mod tests {
 
         assert_eq!(binding, AxBinding::Bound);
         assert!(bound.is_some());
-        assert_eq!(methods(binding), vec!["foreground_hid", "ax"]);
+        assert_eq!(
+            methods(wire::Mode::Visual, binding),
+            vec!["foreground_hid", "ax"]
+        );
         assert_eq!(recorder.counts().2, 1, "only the matched one is still held");
 
         drop(bound);
@@ -1775,7 +2036,7 @@ mod tests {
 
         assert_eq!(binding, AxBinding::Ambiguous);
         assert!(bound.is_none());
-        assert_eq!(methods(binding), vec!["foreground_hid"]);
+        assert_eq!(methods(wire::Mode::Visual, binding), vec!["foreground_hid"]);
         assert_eq!(recorder.counts().2, 0, "nothing ambiguous is held on to");
     }
 
@@ -1890,7 +2151,7 @@ mod tests {
         let launching: Arc<dyn crate::indicator::Launcher> = launcher.clone();
         let stream = FrameRecorder::new();
 
-        let selected = select(
+        let selected = select_visual(
             20,
             1,
             "t1".to_string(),
@@ -1904,6 +2165,8 @@ mod tests {
                 cutoff_ms: None,
                 launcher: &launching,
                 emitter: &crate::capture::Emitter::capturing(),
+            },
+            Capturing {
                 stream: stream.clone(),
                 display_id: 7,
                 facts: facts(),
@@ -1915,6 +2178,268 @@ mod tests {
         };
         assert_eq!(refused.code, "target_binding_unavailable");
         assert!(stream.started().is_empty());
+        assert_eq!(launcher.spawns(), 0);
+    }
+
+    /// A semantic selection of window `window_id` from these windows and this
+    /// application, with a badge the test can count.
+    fn select_semantic_in(
+        window_id: u32,
+        windows: &Arc<dyn Windows>,
+        ax: &Rc<dyn crate::ax::Ax>,
+        launcher: &Arc<crate::indicator::Scripted>,
+    ) -> Result<Target, Failure> {
+        let gate = Gate::new(
+            "boot-test".to_string(),
+            Arc::new(crate::gate::SystemClock::new()),
+        );
+        let launching: Arc<dyn indicator::Launcher> = launcher.clone();
+        select_semantic(
+            window_id,
+            1,
+            "t1".to_string(),
+            &gate,
+            Selecting {
+                windows,
+                ax,
+                identities: &app_identity::Reader::new(app_identity::Scripted::new(Vec::new())),
+                cutoff_ms: None,
+                launcher: &launching,
+                emitter: &crate::capture::Emitter::capturing(),
+            },
+        )
+    }
+
+    /// Window 20 of pid 200, listed, and the application's one accessibility window
+    /// at its frame.
+    fn semantic_desktop() -> (Arc<WindowRecorder>, Rc<crate::ax::Recorder>) {
+        let bounds = at(0.0, 0.0, 800.0, 600.0);
+        let listed = WindowRecorder::new(vec![window(20, 200, bounds)]);
+        (listed, scripted_app(&[("Window 20", ax_frame(bounds))]))
+    }
+
+    // Protocol 13: a semantic binding proves the window as a visual one does, its
+    // process and its accessibility window, and puts the badge up, with no stream
+    // at all; a visual selection of the same window starts exactly one.
+    #[test]
+    fn a_semantic_selection_proves_the_window_and_starts_no_stream() {
+        let (listed, recorder) = semantic_desktop();
+        let windows: Arc<dyn Windows> = listed;
+        let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
+        let launcher = crate::indicator::Scripted::new();
+
+        let target = select_semantic_in(20, &windows, &ax, &launcher)
+            .unwrap_or_else(|refused| panic!("the window binds: {refused:?}"));
+
+        assert_eq!(target.sight.mode(), wire::Mode::Semantic);
+        let payload = selected_payload(&target);
+        assert_eq!(payload["mode"], json!("semantic"));
+        assert_eq!(payload["methods"], json!(["ax"]));
+        assert_eq!(payload["ax_binding"], json!("bound"));
+        assert_eq!(launcher.spawns(), 1, "the badge is up");
+        assert!(matches!(
+            live(Some(&target), "t1", &windows, &ax),
+            Ok(Live::Semantic)
+        ));
+
+        let stream = FrameRecorder::new();
+        stream.deliver_sized(1_000, Health::Live, 1600, 1200, 1600 * 4);
+        let gate = Gate::new(
+            "boot-test".to_string(),
+            Arc::new(crate::gate::SystemClock::new()),
+        );
+        let launching: Arc<dyn indicator::Launcher> = crate::indicator::Scripted::new();
+        let visual = select_visual(
+            20,
+            2,
+            "t2".to_string(),
+            &gate,
+            Selecting {
+                windows: &windows,
+                ax: &ax,
+                identities: &app_identity::Reader::new(app_identity::Scripted::new(Vec::new())),
+                cutoff_ms: None,
+                launcher: &launching,
+                emitter: &crate::capture::Emitter::capturing(),
+            },
+            Capturing {
+                stream: stream.clone(),
+                display_id: 7,
+                facts: facts(),
+            },
+        )
+        .unwrap_or_else(|refused| panic!("the window binds visual too: {refused:?}"));
+        assert_eq!(stream.started().len(), 1, "the counter counts");
+        assert_eq!(selected_payload(&visual.target)["mode"], json!("visual"));
+    }
+
+    // Two windows of one application with the same title: the one at the bound
+    // window's frame is the one bound, and the other going away changes nothing. Two
+    // that cannot be told apart, or none at the frame, bind nothing, and no badge
+    // goes up for a binding that was never made.
+    #[test]
+    fn a_semantic_selection_binds_the_one_accessibility_window_at_its_frame_or_nothing() {
+        let here = at(0.0, 0.0, 800.0, 600.0);
+        let there = at(820.0, 0.0, 800.0, 600.0);
+        let listed = WindowRecorder::new(vec![
+            window(20, 200, here),
+            WindowFacts {
+                title: "Window 20".to_string(),
+                ..window(21, 200, there)
+            },
+        ]);
+        let windows: Arc<dyn Windows> = listed;
+        let twins = scripted_app(&[
+            ("Window 20", ax_frame(there)),
+            ("Window 20", ax_frame(here)),
+        ]);
+        let ax: Rc<dyn crate::ax::Ax> = twins.clone();
+        let launcher = crate::indicator::Scripted::new();
+
+        let target = select_semantic_in(20, &windows, &ax, &launcher)
+            .unwrap_or_else(|refused| panic!("the one at its frame binds: {refused:?}"));
+        twins.vanish(0);
+        assert!(live(Some(&target), "t1", &windows, &ax).is_ok());
+        twins.vanish(1);
+        let closed = live(Some(&target), "t1", &windows, &ax).expect_err("its own one closed");
+        assert_eq!(closed.code, "target_unavailable");
+
+        for (labels, binding) in [
+            (
+                vec![("Window 20", ax_frame(here)), ("Window 20", ax_frame(here))],
+                "ambiguous",
+            ),
+            (vec![("Window 20", ax_frame(there))], "unavailable"),
+        ] {
+            let app: Rc<dyn crate::ax::Ax> = scripted_app(&labels);
+            let launcher = crate::indicator::Scripted::new();
+            let refused = select_semantic_in(20, &windows, &app, &launcher)
+                .err()
+                .expect(binding);
+            assert_eq!(refused.code, "ax_binding_unavailable", "{binding}");
+            let detail = refused.detail.unwrap_or_default();
+            assert!(detail.contains(binding), "{detail}");
+            assert!(detail.contains("mode visual"), "{detail}");
+            assert_eq!(launcher.spawns(), 0, "{binding}: no badge");
+        }
+    }
+
+    // Minimized is said as such, at selection and after it, and binds nothing.
+    #[test]
+    fn a_minimized_window_is_neither_bound_semantic_nor_worked_in() {
+        let (listed, recorder) = semantic_desktop();
+        let windows: Arc<dyn Windows> = listed.clone();
+        let ax: Rc<dyn crate::ax::Ax> = recorder;
+        let launcher = crate::indicator::Scripted::new();
+        let target = select_semantic_in(20, &windows, &ax, &launcher).expect("bound");
+
+        listed.change(20, |window| window.on_screen = false);
+        let refused = live(Some(&target), "t1", &windows, &ax).expect_err("minimized");
+        assert_eq!(refused.code, "target_minimized");
+
+        let launcher = crate::indicator::Scripted::new();
+        let refused = select_semantic_in(20, &windows, &ax, &launcher)
+            .err()
+            .expect("minimized");
+        assert_eq!(refused.code, "target_minimized");
+        assert_eq!(launcher.spawns(), 0);
+    }
+
+    // With no stream to end with it, a closed window is caught by the window server
+    // no longer listing it, or by its accessibility window naming nothing while
+    // something else is listed under its id; and an id another application's window
+    // has now is never the bound window, whatever it is titled.
+    #[test]
+    fn a_closed_or_reused_window_never_revives_a_semantic_binding() {
+        let (listed, recorder) = semantic_desktop();
+        let windows: Arc<dyn Windows> = listed.clone();
+        let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
+        let launcher = crate::indicator::Scripted::new();
+        let target = select_semantic_in(20, &windows, &ax, &launcher).expect("bound");
+
+        listed.change(20, |window| window.pid = 300);
+        let reused = live(Some(&target), "t1", &windows, &ax).expect_err("another's window");
+        assert_eq!(reused.code, "target_unavailable");
+        assert!(
+            reused
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("another application")),
+            "{reused:?}"
+        );
+
+        listed.change(20, |window| window.pid = 200);
+        recorder.vanish(0);
+        let closed = live(Some(&target), "t1", &windows, &ax).expect_err("closed");
+        assert_eq!(closed.code, "target_unavailable");
+        assert!(
+            closed
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("closed")),
+            "{closed:?}"
+        );
+
+        listed.remove(20);
+        let unlisted = live(Some(&target), "t1", &windows, &ax).expect_err("gone");
+        assert_eq!(unlisted.code, "target_unavailable");
+    }
+
+    // An accessibility window that will not answer is a binding whose controls
+    // cannot be reached, said as such: the grant withdrawn, or the application
+    // hung. Never a window that closed, and never one still worked in.
+    #[test]
+    fn a_withdrawn_grant_refuses_a_semantic_binding_by_name() {
+        for (unread, said) in [
+            (crate::ax::Unread::Refused, "refused to answer"),
+            (crate::ax::Unread::NoAnswer, "did not answer in time"),
+        ] {
+            let (listed, recorder) = semantic_desktop();
+            let windows: Arc<dyn Windows> = listed;
+            let ax: Rc<dyn crate::ax::Ax> = recorder.clone();
+            let launcher = crate::indicator::Scripted::new();
+            let target = select_semantic_in(20, &windows, &ax, &launcher).expect("bound");
+
+            recorder.fails_facts_for(0, unread);
+            let refused = live(Some(&target), "t1", &windows, &ax).expect_err(said);
+            assert_eq!(refused.code, "ax_binding_unavailable", "{said}");
+            let detail = refused.detail.unwrap_or_default();
+            assert!(detail.contains(said), "{detail}");
+            assert!(detail.contains("Accessibility grant"), "{detail}");
+        }
+    }
+
+    // A Stop while a semantic selection reads the bound process's identity ends it
+    // as it ends a visual one, in the same wait: nothing is bound, and no badge
+    // goes up.
+    #[test]
+    fn a_stop_while_a_semantic_selection_reads_the_identity_binds_nothing() {
+        let (listed, recorder) = semantic_desktop();
+        let windows: Arc<dyn Windows> = listed;
+        let ax: Rc<dyn crate::ax::Ax> = recorder;
+        let launcher = crate::indicator::Scripted::new();
+        let launching: Arc<dyn indicator::Launcher> = launcher.clone();
+        let gate = system_gate();
+        gate.control(crate::wire::ControlAction::Pause, None);
+
+        let refused = select_semantic(
+            20,
+            1,
+            "t1".to_string(),
+            &gate,
+            Selecting {
+                windows: &windows,
+                ax: &ax,
+                identities: &notes_signed_by(200),
+                cutoff_ms: None,
+                launcher: &launching,
+                emitter: &crate::capture::Emitter::capturing(),
+            },
+        )
+        .err()
+        .expect("a Stop ends the selection");
+
+        assert_eq!(refused.code, "cancelled");
         assert_eq!(launcher.spawns(), 0);
     }
 
