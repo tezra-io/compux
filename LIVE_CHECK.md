@@ -3518,33 +3518,57 @@ Give the terminal Screen Recording back now if step 0 took it away.
 
 # Live check — waits woken by accessibility notifications (M119, change 8)
 
+**The sitting, in plain steps.** About three and a half hours on one Mac, most of it
+the bench running by itself; the times are estimates from the bench's own pacing.
+
+1. **Build** (about 10 minutes, step 0): the baseline at the commit `m119/observer`
+   branches from, which is the release candidate (`m119/semantic` as it would ship);
+   the candidate at the tip of `m119/observer`; and the badge,
+   `scripts/build_indicator.sh`, which writes `/tmp/compux-indicator` beside both.
+2. **Grant and set up** (about 10 minutes, step 0): Accessibility on the terminal you
+   run from, Screen Recording off for it; TextEdit with one empty untitled document,
+   Safari and Chrome with one window and one tab each; the fixture page, the menu tool
+   and the bench.
+3. **Practice round** (about 15 minutes, step 1): the handshake, every step twice, and
+   the schedule gate. Go on only once the gate reads 22.
+4. **Run 1** (about 40 minutes): steps 2 and 2b.
+5. **Between runs 1 and 2** (about 35 minutes): steps 4 to 7, then the window-binding
+   check above ("one window, bound semantic") on `/tmp/compux-baseline`, the same
+   binary this check measures as its baseline. It touches nothing this check uses.
+6. **Run 2** (about 40 minutes), an hour after run 1 began: steps 2 and 2b.
+7. **Run 3** (about 40 minutes), an hour after run 2 began: steps 2 and 2b.
+8. **Last** (about 30 minutes): step 3, the quiet 25-second waits. Then fill in step 8.
+
 On macOS a wait on `value`, `window_title` or `menu_open` now looks once first, and only
 when that look does not find its condition holding does it subscribe, for as long as it
 waits, to the notifications that announce its kind's changes and nothing else:
 `AXValueChanged` on the control and on the application for `value`; `AXTitleChanged`,
 `AXFocusedWindowChanged`, `AXMainWindowChanged` and `AXWindowCreated` for
 `window_title`; `AXMenuOpened` for `menu_open` (PROTOCOL.md §5.1). Its second look comes
-100 ms after the first, as the poll's would. After that, only when the application took
-every name does the wait look every 250 ms where it used to look every 100 ms, and a
-notification brings the next look forward: to 100 ms after the last look began when it
-comes before then, where the poll would have looked anyway, else to 25 ms after it. The
-look after one a notification brought comes 100 ms later, not at the tick, and earns no
-such follow-up itself. A name the application does not take puts the wait back on the
-100 ms poll and writes one line on stderr; a broken system refuses the wait after its
-first look. Every other kind subscribes to nothing and looks every 100 ms, as before.
-The watch changes when a wait looks, never what it answers.
+100 ms after the first, as the poll's would, or as soon as subscribing ends when that
+took longer. A wait shorter than 200 ms subscribes to nothing: its one look after the
+first, at 100 ms, is one no notification could bring sooner. After that, only when the
+application took every name does the wait look every 250 ms where it used to look every
+100 ms, and a notification brings the next look forward: to 100 ms after the last look
+began when it comes before then, where the poll would have looked anyway, else to 25 ms
+after it. The look after one a notification brought comes 100 ms later, not at the tick,
+and earns no such follow-up itself. A name the application does not take puts the wait
+back on the 100 ms poll and writes one line on stderr; a broken system refuses the wait
+after its first look. Every other kind subscribes to nothing and looks every 100 ms, as
+before. The watch changes when a wait looks, never what it answers.
 
 The schedule is proved in scripted time (`semantic.rs`, `ax.rs`, `main.rs`): a quiet
 five-second wait looks 22 times where the poll looks 51; a wait whose condition already
-holds looks once and subscribes to nothing; a change made while the wait subscribes is
-read at the poll's mark; a notification before the poll's mark is read at the mark and
-one after it 25 ms later, and what becomes readable a moment after its notification is
-read 100 ms after the look that notification brought; a name not taken, a busy or
-missing control, a wait with no time left and a pause while subscribing all leave the
-wait on the poll or end it, with every name taken removed; a park refused mid-wait
-refuses the wait. What no test here can prove is what real applications post, and what
-that buys in real time, messages and CPU. **Nothing has been measured yet: no number in
-this branch is a claim until this section has been run.**
+holds looks once and subscribes to nothing, and so does one shorter than 200 ms; a
+change made while the wait subscribes is read at the poll's mark; a notification before
+the poll's mark is read at the mark and one after it 25 ms later, and what becomes
+readable a moment after its notification is read 100 ms after the look that notification
+brought; a name not taken, a busy or missing control, a wait with no time left and a
+pause while subscribing all leave the wait on the poll or end it, with every name taken
+removed; a park refused mid-wait refuses the wait. What no test here can prove is what
+real applications post, and what that buys in real time, messages and CPU. **Nothing has
+been measured yet: no number in this branch is a claim until this section has been
+run.**
 
 What the schedule predicts, so that a real gain can be told from a notification that
 never came. A change that lands at a random moment of the schedule is read by the poll
@@ -3558,7 +3582,9 @@ application took the names and never posted: it waited the tick, and is slower t
 baseline. A wait whose condition already holds costs both builds one look. A quiet five
 seconds costs 51 looks on the poll against 22, and a quiet 25 seconds 251 against 102;
 on `window_title` that is 153 messages against 74 (753 against 314 over 25 s), and on
-`value` 255 against 114 (1255 against 514). An idle wake-up, a notification for a change
+`value` 255 against 114 (1255 against 514). The baseline reaches fewer: it sleeps 100 ms
+less its look in 25 ms slices, each slice runs a little late, and it takes about 48 to
+51 looks in 5 s and about 240 in 25 s. An idle wake-up, a notification for a change
 the wait does not read, costs the candidate two looks: the one it brings and the one
 100 ms after it.
 
@@ -3566,8 +3592,9 @@ Expected outcome in one line: on one Mac, with the builds alternated, the candid
 answers `window_title` and `value` changes on TextEdit, Safari and Chrome sooner at p50
 than the baseline and never later, answers a condition that already holds as soon as
 the baseline does, takes fewer looks, messages and application CPU on a quiet wait,
-answers a Stop, a quit and a stopped or busy application within the baseline's time
-plus at most 100 ms, and refuses only where the system is broken.
+answers a Stop, a quit and a stopped or busy application as the baseline does, spending
+at most 100 ms more outside its looks (its removals), and refuses only where the system
+is broken.
 
 > **Nothing here sends a key or a pointer event.** The bench presses a menu through
 > accessibility (`/tmp/menupress`), sets TextEdit's text and its window's title through
@@ -3586,12 +3613,16 @@ plus at most 100 ms, and refuses only where the system is broken.
   git switch --detach "$(git merge-base m119/semantic m119/observer)" \
     && cargo build --release && cp target/release/compux /tmp/compux-baseline
   git switch m119/observer && cargo build --release && cp target/release/compux /tmp/compux-candidate
+  ../../scripts/build_indicator.sh
   ```
 
   The baseline is the release candidate: `m119/semantic` as it would ship without this
   change. It is also the binary the section above (one window, bound semantic) runs on;
   run that section's steps on this same `/tmp/compux-baseline`, in the same sitting, so
-  the build measured here as the baseline is the one that check passed.
+  the build measured here as the baseline is the one that check passed. That section
+  needs the badge beside the helper: `build_indicator.sh` writes `/tmp/compux-indicator`
+  by default, which is beside both builds; without it `hello` says `"indicator":
+  "missing"` and its step 1 fails.
 
   Sign both the same way, both with the release identity or both ad-hoc
   (`codesign -s - -f <binary>`), never one of each: the signature decides what macOS
@@ -3693,7 +3724,10 @@ xcrun swiftc -O -o /tmp/menupress /tmp/menupress.swift
   covers two of the candidate's ticks, so no phase of either schedule is favoured. A
   TextEdit `window_title` row retitles TextEdit's one window (`name of window 1`, which
   TextEdit's scripting dictionary marks writable), so it measures `AXTitleChanged` on
-  the window the wait reads, as the browser rows do. Touch nothing while it runs.
+  the window the wait reads, as the browser rows do. If TextEdit refuses the retitle,
+  osascript fails and the bench stops on that row, loud: leave the TextEdit
+  `window_title` rows out and decide `window_title` on the browser rows. Touch nothing
+  while it runs.
 
   A wait is **invalid**, counted and left out, never averaged in, when it was refused,
   when it was sent at or after its change, when the change took more than 50 ms to make
@@ -3720,6 +3754,17 @@ xcrun swiftc -O -o /tmp/menupress /tmp/menupress.swift
   depends on the menu, and those rows print `n/a`. An exact count for every kind would
   need an `ax_messages` field on the `wait_for` reply, as `elements` carries; this change
   adds no wire, so that is left as an option.
+
+  **Time outside the looks.** A reply's `waited_ms` ends at the wait's last look, and
+  the candidate removes its watch after that, before it replies. So `answered − sent −
+  waited_ms`, which the bench prints as `outside_ms`, is the time a wait spent outside
+  its looks: the request's own work before the first, and the candidate's removals
+  after the last. Where Safari is stopped or quits, or TextEdit is busy, the wall time
+  says little: a title look on a stopped application waits out its 1 s timeout, and
+  the last one can begin just before the deadline. Steps 5 to 7 compare `outside_ms`
+  instead. They pass when every candidate wait's is at most the baseline's median plus
+  120 ms: 100 ms for removals, and about 20 for noise. The bench prints that verdict.
+  A removal that ignored its timeout would show as a second or more.
 
   **A listing lasts 30 s** (`ttl_ms`). The steps whose waits name a listing of Safari
   (5 and 7) send every such wait within that; a wait answered `expired_observation` was
@@ -3790,8 +3835,8 @@ def stopped(app):
     """The application stopped for the block and let run again on every way out
     of it: an error, Ctrl-C, SIGTERM or SIGHUP."""
     target = pid_of(app)
-    os.kill(target, signal.SIGSTOP)
     try:
+        os.kill(target, signal.SIGSTOP)
         yield
     finally:
         os.kill(target, signal.SIGCONT)
@@ -3892,6 +3937,29 @@ def outcome(reply):
     return "met" if reply.get("met") else "not met"
 
 
+def outside(sent, answered, reply):
+    """The time a wait spent outside its looks, before its first and after its
+    last: `waited_ms` ends at the last look, and the candidate removes its watch
+    after that, before it replies. None for a refusal, which has no `waited_ms`."""
+    if reply.get("ok") is False:
+        return None
+    return round(answered - sent - reply.get("waited_ms", 0))
+
+
+def verdict(rows):
+    """Every candidate wait's time outside its looks against the baseline's
+    median: removing may add 100 ms, and about 20 more is noise. A removal that
+    ignored its timeout would show as a second or more."""
+    times = {name: [row["outside_ms"] for row in group if row["outside_ms"] is not None]
+             for name, group in rows.items()}
+    if not times["baseline"] or not times["candidate"]:
+        print("   outside_ms: not compared, a build answered nothing but refusals")
+        return
+    base, worst = statistics.median(times["baseline"]), max(times["candidate"])
+    print("   outside_ms: baseline median %.0f, candidate max %.0f: %s"
+          % (base, worst, "pass" if worst <= base + 120 else "FAIL, more than 120 ms over"))
+
+
 def schedule(lines, kind, looks):
     """`announced`, `unsubscribed`, or `poll` and why. A wait answered by its
     first look subscribes to nothing; the candidate writes a line whenever an
@@ -3981,7 +4049,8 @@ def condition(side, app, kind, tag):
 def drive(app, kind, tag):
     """Makes the change now, from the bench: (when it began, when it was done).
     A TextEdit title is a retitle of its one window, which its scripting
-    dictionary marks writable (NSCoreSuite: a window's name has no ReadOnly)."""
+    dictionary marks writable (NSCoreSuite: a window's name has no ReadOnly). A
+    TextEdit that refuses it fails osascript, which stops the bench on that row."""
     if kind == "menu":
         pressed, _code = subprocess.run(["/tmp/menupress", "open", str(pid_of(app)), MENU],
                                         capture_output=True, text=True).stdout.split()
@@ -4137,7 +4206,8 @@ def timed(app, kind, rounds, run, label, what):
 def quiet(app, rounds, timeout_s):
     """Waits that are never met: looks, messages and CPU. A candidate looks at
     0, 100, then every 250 ms and at the deadline; each look above that count
-    is the application waking it while idle."""
+    is the application waking it while idle. The baseline's count is a most:
+    its 100 ms sleeps run a little late, so it falls short of it."""
     ready(app)
     if app != "textedit":
         navigate(app, int(now_ms() + 3_600_000), "never-shown")
@@ -4162,7 +4232,7 @@ def quiet(app, rounds, timeout_s):
                     "messages": messages(name, kind, looks, lines),
                     "schedule": schedule(lines, kind, looks)[0] if name == "candidate" else "poll"}
         _, rows = alternated(sides, rounds, run)
-        print("== %s quiet %s (%d s, never met; a quiet schedule looks %s)"
+        print("== %s quiet %s (%d s, never met; a quiet schedule looks %s, the baseline's at most)"
               % (app, kind, timeout_s, schedules))
         for name in sides:
             for row in rows[name]:
@@ -4219,8 +4289,9 @@ def quit_mid_wait(name):
     time.sleep(0.8)
     osa('tell application "Safari" to quit')
     answered, reply = side.recv()
-    row = {"after_ms": round(answered - sent), "outcome": outcome(reply), "reply": reply,
-           "lines": side.stderr()}
+    row = {"after_ms": round(answered - sent), "waited_ms": reply.get("waited_ms"),
+           "looks": reply.get("looks"), "outside_ms": outside(sent, answered, reply),
+           "outcome": outcome(reply), "reply": reply, "lines": side.stderr()}
     side.side.stdin.close()
     return row
 
@@ -4235,8 +4306,9 @@ def quit_before_wait(name):
     sent = side.send({"action": "wait_for", **named,
                       "until": {"kind": "window_title", "contains": "never-shown", "timeout_ms": 3000}})
     answered, reply = side.recv()
-    row = {"after_ms": round(answered - sent), "outcome": outcome(reply), "reply": reply,
-           "lines": side.stderr()}
+    row = {"after_ms": round(answered - sent), "waited_ms": reply.get("waited_ms"),
+           "looks": reply.get("looks"), "outside_ms": outside(sent, answered, reply),
+           "outcome": outcome(reply), "reply": reply, "lines": side.stderr()}
     side.side.stdin.close()
     return row
 
@@ -4245,10 +4317,14 @@ def quits(rounds):
     order = ["baseline", "candidate", "candidate", "baseline"] * rounds
     for label, run in (("quits 0.8 s into the wait", quit_mid_wait),
                        ("quit before the wait, which names its listing", quit_before_wait)):
-        rows = [(name, run(name)) for name in order[:2 * rounds]]
+        rows = {"baseline": [], "candidate": []}
+        for name in order[:2 * rounds]:
+            rows[name].append(run(name))
         print("== Safari %s (window_title, 3 s)" % label)
-        for name, row in rows:
-            print("%-9s %s" % (name, json.dumps(row)))
+        for name in rows:
+            for row in rows[name]:
+                print("%-9s %s" % (name, json.dumps(row)))
+        verdict(rows)
     subprocess.run(["open", "-a", "Safari"], check=True)
 
 
@@ -4269,13 +4345,15 @@ def stalled(rounds):
         with stopped("safari"):
             answered, reply = side.recv()
         time.sleep(0.5)
-        return {"after_ms": round(answered - sent), "outcome": outcome(reply),
-                "looks": reply.get("looks"), "lines": side.stderr()}
+        return {"after_ms": round(answered - sent), "waited_ms": reply.get("waited_ms"),
+                "looks": reply.get("looks"), "outside_ms": outside(sent, answered, reply),
+                "outcome": outcome(reply), "lines": side.stderr()}
     _, rows = alternated(sides, rounds, run)
     print("== Safari stopped 0.8 s into a watched wait (window_title, 3 s)")
     for name in sides:
         for row in rows[name]:
             print("%-9s %s" % (name, json.dumps(row)))
+    verdict(rows)
 
 
 def busy(rounds):
@@ -4308,8 +4386,8 @@ def busy(rounds):
                 sent = side.send({"action": "wait_for", "until": dict(until, timeout_ms=2000)})
                 answered, reply = side.recv()
                 return {"wall": answered - sent, "waited_ms": reply.get("waited_ms", 0),
-                        "looks": reply.get("looks", 0), "outcome": outcome(reply),
-                        "lines": side.stderr()}
+                        "looks": reply.get("looks", 0), "outside_ms": outside(sent, answered, reply),
+                        "outcome": outcome(reply), "lines": side.stderr()}
             _, rows = alternated(sides, rounds, run)
             print("== busy TextEdit, %s, 2 s never met" % kind)
             for name in sides:
@@ -4319,6 +4397,7 @@ def busy(rounds):
                       % (name, statistics.median(row["wall"] for row in rows[name]),
                          statistics.median(row["waited_ms"] for row in rows[name]),
                          statistics.median(row["looks"] for row in rows[name]), answers, lines))
+            verdict(rows)
     finally:
         done.set()
         cycler.join()
@@ -4329,10 +4408,14 @@ def both(sides, named, until):
     Safari: what each answered, after how long, and its stderr."""
     sent = {name: side.send({"action": "wait_for", **named[name], "until": dict(until, timeout_ms=3000)})
             for name, side in sides.items()}
+    rows = {}
     for name, side in sides.items():
         answered, reply = side.recv()
-        print("%-9s %-12s after %.0f ms: %s  stderr: %s"
-              % (name, until["kind"], answered - sent[name], outcome(reply), side.stderr()))
+        rows[name] = [{"outside_ms": outside(sent[name], answered, reply)}]
+        print("%-9s %-12s after %.0f ms, waited_ms %s, looks %s, outside_ms %s: %s  stderr: %s"
+              % (name, until["kind"], answered - sent[name], reply.get("waited_ms"),
+                 reply.get("looks"), rows[name][0]["outside_ms"], outcome(reply), side.stderr()))
+    verdict(rows)
 
 
 WATCHED = {"kind": "window_title", "contains": "never-shown"}
@@ -4415,8 +4498,9 @@ terminal has no Accessibility grant, and nothing below is worth running until it
 `safari value` is here because Safari's field is served by its web content process
 while the candidate registers `AXValueChanged` on it through an observer made for
 Safari's own pid, and whether Safari takes that is not known until this runs: write
-down its candidate schedule (`announced`, or `poll` and why). Any refusal on a healthy
-system is a finding: write it down and stop.
+down its candidate schedule (`announced`, or `poll` and why). A refusal there is a
+finding: write it down with its detail, leave the Safari `value` rows out, and go on,
+since each kind is decided on its own (step 8).
 
 Then every other step, two rounds each, so a step that cannot run on this Mac fails
 here and not an hour into the timed runs:
@@ -4436,11 +4520,11 @@ Last, the schedule itself, before any timed run:
 bench quiet textedit 1 5
 ```
 
-Required: on every kind, every baseline wait 51 looks and every candidate wait 22, each
-candidate wait `announced`. 21 is a build that subscribed before its first look, not
-this one; 51 on the candidate is a wait on the poll (read its schedule and the line
-that put it there); 23 or 24 is TextEdit waking it. Run it again on anything but 22,
-and do not go on to step 2 until a whole run reads 51 and 22.
+Required: every candidate wait, on every kind, 22 looks and `announced`. 21 is a build
+that subscribed before its first look, not this one; 50 or 51 is a wait on the poll
+(read its schedule and the line that put it there); 23 or 24 is TextEdit waking it. Run
+it again on anything but 22, and do not go on to step 2 until a whole run reads 22. The
+baseline is not gated: 48 to 51 is right, because its 100 ms sleeps run a little late.
 
 ## 2. Change to answer: nine rows
 
@@ -4492,7 +4576,9 @@ Reading the rows:
   candidate row near 125 ms at p50 and 240 ms at p95 is a wait whose application took
   every name and did not post the change: write down which, because that is what this
   step exists to find out.
-* **A candidate wait on the poll** is answered as the baseline answers, in as many looks.
+* **A candidate wait on the poll** is answered as the baseline answers, in one or two
+  looks more: it parks to a fixed moment and takes a look at the deadline, where the
+  baseline's 100 ms sleeps run a little late.
   Write down the reason line: `-25207` or `-25208` (the application does not post that
   notification), `-25202` (the control was gone), `-25204` (the application was busy).
 * **A refusal** on any row is a finding, whichever build gave it: the setup is healthy,
@@ -4534,18 +4620,21 @@ down, per app, kind and build, the mean of `looks`, `extra_looks`, `messages`,
 `app_cpu_ms` and `helper_cpu_ms`, the candidate's schedules, and any `error`: a refused
 quiet wait is a finding.
 
-Expected when the application posts nothing while it sits there: 251 looks for the
-baseline against 102 for the candidate on every kind; 753 messages against 314 on
-`window_title` and 1255 against 514 on `value`; less application CPU and less helper CPU
-for the candidate. A candidate whose CPU is not below the baseline's on a row where its
-looks are, write down too: it means the looks were not what the application spent its
-time on.
+Expected when the application posts nothing while it sits there: about 240 to 251 looks
+for the baseline against 102 for the candidate on every kind (101 if the candidate's
+timer ran 150 ms late over the 25 s); about 720 to 753 messages against 314 on
+`window_title` and about 1200 to 1255 against 514 on `value`; less application CPU and
+less helper CPU for the candidate. A candidate whose CPU is not below the baseline's on
+a row where its looks are, write down too: it means the looks were not what the
+application spent its time on.
 
 **Idle wake-ups.** `extra_looks` is a wait's looks above its build's quiet schedule
 (251 or 102). An idle wake-up costs the candidate two looks, the one it brings and the
 one 100 ms after it; since the tick then counts from the first of the two, each wake-up
 adds one to two looks to the count. Write down the mean `extra_looks` per app, kind and
-build (the baseline's is 0 unless a look ran long). `value` is asked for on the
+build. A negative one is timer lateness, not a fault: the baseline's 100 ms sleeps run a
+little late, so its count sits about 10 below 251, and a candidate can lose one look the
+same way. `value` is asked for on the
 application as well as on the control: a `value` row with many more extra looks than the
 `window_title` row on the same app is the application announcing values of controls the
 wait does not read. Whether the application's registration stays is decided from these
@@ -4571,26 +4660,30 @@ Two rows, each six waits alternating the builds, on `window_title` for 3 s; the 
 reopens Safari before each wait and at the end:
 
 * **Safari quits 0.8 s into the wait.** Expected: the candidate answers what the
-  baseline answers (the same `outcome`), within 100 ms of the baseline's time. On its
-  stderr, nothing, or one `… removal not answered in time (AXError -25204) …` line: an
-  application that has gone answers its first removal `-25202`, which ends removing
-  without a word, or `-25204`, which ends it with that line. A `removal refused` line
-  fails the check.
+  baseline answers (the same `outcome`), both after about 3 s, and the bench's
+  `outside_ms` verdict passes. On its stderr, nothing, or one `… removal not answered in
+  time (AXError -25204) …` line: an application that has gone answers its first removal
+  `-25202`, which ends removing without a word, or `-25204`, which ends it with that
+  line. A `removal refused` line fails the check.
 * **Safari quit before the wait**, which names the listing it made of Safari's page
   before the quit. The candidate's first look meets a dead pid, and so does its
-  `AXObserverCreate`. Expected: the candidate answers what the baseline answers. A
-  candidate that refuses (`refused: ax_action_failed: …`) where the baseline answers
-  otherwise is a finding: the watch changed what a wait answers. Write down both
-  answers whatever they are.
+  `AXObserverCreate`. Expected: the candidate answers what the baseline answers, and
+  the `outside_ms` verdict passes. A candidate that refuses (`refused:
+  ax_action_failed: …`) where the baseline answers otherwise is a finding to report,
+  since the watch changed what a wait answers. The likely remedy is to read an
+  `AXObserverCreate` failure on a pid no longer running as not taken, which would put
+  the wait on the poll. Write down both answers whatever they are.
 
 `bench stalled`
 
 Each build waits 3 s on Safari's title, five times, alternated, the wait naming a
 listing of Safari's page; 0.8 s in, after the candidate has subscribed, the bench stops
-Safari, and lets it run again once the reply is in. Expected: both builds answer the
-same `outcome`, and the candidate within 100 ms of the baseline's time. Its removals
-meet a stopped Safari, so one `… removal not answered in time (AXError -25204) …` line
-per wait, or none, is accepted; `removal refused` fails.
+Safari, and lets it run again once the reply is in. Each look on the stopped Safari
+waits out its 1 s timeout, so the baseline answers after about 3.8 to 3.9 s and the
+candidate after about 3.95 s; that difference is mostly its removals, and the wall times
+are not the check. Expected: both builds answer the same `outcome`, and the `outside_ms`
+verdict passes. Its removals meet a stopped Safari, so one `… removal not answered in
+time (AXError -25204) …` line per wait, or none, is accepted; `removal refused` fails.
 
 A candidate that answers otherwise than the baseline in any row here fails the check,
 because the watch must not change what a wait answers.
@@ -4603,20 +4696,22 @@ For the whole step TextEdit is stopped 150 ms of every 200, never longer, so its
 accessibility answers come late but within the 250 ms each message may take. Each build
 waits 2 s, ten times, alternated, for a title that never comes, then for a button that
 never appears. The bench prints per build the median wall time, `waited_ms` and looks,
-the answers, and the stderr lines.
+the answers, the stderr lines and the `outside_ms` verdict.
 
-Removing is the candidate's median wall time less the baseline's. Adding is not
+Removing is read from `outside_ms` (step 0), not from the wall times: their medians move
+with where each look fell among TextEdit's stops, which is noise. Adding is not
 measured: the candidate subscribes after its first look and inside its `waited_ms`,
 which counts from that look, so both builds report about 2,000 ms, and the reply carries
 nothing that says how long subscribing took. A `subscribe_ms` field on the `wait_for`
 reply would; this change adds no wire, so that is left as an option.
 
-Expected: both builds answer `not met`; removing at most 100 ms, after which the
-candidate writes `removals spent their 100 ms before …`, or a removal TextEdit did not
-answer in time writes `… removal not answered in time (AXError -25204) …`, either
-allowed in this step; a `not taken (AXError -25204)` line when a name met the stop and
-waited past its timeout, which puts that wait on the poll; the `appears` rows alike for
-both builds, since `appears` subscribes to nothing.
+Expected: both builds answer `not met`; the `outside_ms` verdict passes, since removing
+takes at most 100 ms, after which the candidate writes `removals spent their 100 ms
+before …`, or a removal TextEdit did not answer in time writes `… removal not answered
+in time (AXError -25204) …`, either allowed in this step; a `not taken (AXError -25204)`
+line when a name met the stop and waited past its timeout, which puts that wait on the
+poll, where it takes one or two looks more than the baseline; the `appears` rows alike
+for both builds, since `appears` subscribes to nothing.
 
 ## 7. Broken against busy: refused or on the poll
 
@@ -4624,23 +4719,29 @@ Both runs point Safari at the page with no change ahead and start both builds; e
 lists Safari's page while Safari is in front, and every wait names that listing, so it
 reads Safari and not the terminal you work in. Each build then gets, at the same time
 as the other, a `window_title` wait of 3 s, which subscribes, and then an `appears`
-wait, which does not.
+wait, which does not. The bench prints each wait's `waited_ms`, looks and `outside_ms`,
+and the `outside_ms` verdict for each pair that both builds answered without refusing.
 
-`bench refused`, a broken system: when the bench asks, turn the launching terminal off
-in System Settings, Privacy & Security, Accessibility, then press return within 20 s.
-On the `window_title` wait the candidate must answer right after its first look,
-`refused: ax_action_failed: …`, the detail naming AXError `-25211` and where it failed
-(`AXObserverCreate`, or `AXTitleChanged`, the first name it asks for). Write down what
-the baseline answers in its 3 s. Turn the terminal back on.
+`bench refused`, a broken system: before you start it, open System Settings, Privacy &
+Security, Accessibility, so that the 20 s only has to cover the switch, any password
+prompt and the return. When the bench asks, turn the launching terminal off there, then
+press return within 20 s. On the `window_title` wait the candidate must answer right
+after its first look, `refused: ax_action_failed: …`, the detail naming AXError `-25211`
+and where it failed (`AXObserverCreate`, or `AXTitleChanged`, the first name it asks
+for). Write down what the baseline answers in its 3 s. Turn the terminal back on.
 
 `bench unanswered`, a busy application: the bench stops Safari itself for both builds'
-waits and lets it run again on every way out. On the `window_title` wait the candidate
-must answer what the baseline answers, after about as long, and its stderr must carry
-`pid …: AXTitleChanged on the application not taken (AXError -25204): this wait looks
-at the poll`. A refusal here fails the check: a busy application is not a broken system.
+waits and lets it run again on every way out. Each look on the stopped Safari waits
+out its 1 s timeout, so both builds answer the `window_title` wait after 3 to 4 s, and
+the candidate about 250 ms after the baseline: its one add waits out its own timeout,
+inside its `waited_ms`. On the `window_title` wait the candidate must answer what the
+baseline answers, the `outside_ms` verdict must pass, and its stderr must carry `pid …:
+AXTitleChanged on the application not taken (AXError -25204): this wait looks at the
+poll`. A refusal here fails the check: a busy application is not a broken system.
 
 In both runs the `appears` wait subscribes to nothing, so the candidate must answer it
-as the baseline does: the same answer, after about as long, and no stderr line.
+as the baseline does: the same answer, a passing `outside_ms` verdict, and no stderr
+line.
 
 ## 8. The decision (proposed, owner to confirm)
 
