@@ -749,13 +749,13 @@ Every `error` code protocol 13 answers; protocol 13 adds `visual_binding_require
 | `untagged_frame` | A line with no `type` (protocol 6); answered in the `ack` family. |
 | `unknown_frame_type` | A `type` this wire does not have. |
 | `request_too_large` | A line over 65 536 bytes; never correlated. |
-| `unknown_field` | A field this action does not take, or a retired one (`screenshot_after`); `mode` on any action but `select_target` and `windows` (§10.2). |
+| `unknown_field` | A field this action does not take, or a retired one (`screenshot_after`); `mode` on any action but `select_target` and `windows`, whatever it holds (§10.2). |
 | `unknown_action` | An action this build does not have. |
 | `observation_required` | An addressed action, or `type`/`elements` with `element_ref`/`root`, without `observation_id`. |
 | `element_required` | A verb on a reference without `element_ref`. |
 | `addressing_conflict` | A point and `element_ref` on one request. |
 | `check_unsupported` | A check on an action that dispatches no input, a string `semantic` check on an action that named no control, or a malformed check object. |
-| `invalid_argument` | A wrong value: an unknown scope, an empty query, a refused combination, a bad `until`, `toggle` without a boolean `on`, `type` without `text`, `select_target` without a `mode` or with one that is neither `semantic` nor `visual`, a semantic `windows` that names a `display`, a `scroll` `amount` that is not a whole number from 1 to 50 (the most notches one scroll turns; nothing sent, never turned down to the cap); on Linux, `set_value` on a control that takes a number with text that is no finite number (nothing sent). |
+| `invalid_argument` | A wrong value: an unknown scope, an empty query, a refused combination, a bad `until`, `toggle` without a boolean `on`, `type` without `text`, `select_target` without a `mode` or with one that is neither `semantic` nor `visual`, a semantic `windows` or `select_target` that names a `display`, a `scroll` `amount` that is not a whole number from 1 to 50 (the most notches one scroll turns; nothing sent, never turned down to the cap); on Linux, `set_value` on a control that takes a number with text that is no finite number (nothing sent). |
 
 **The gate**
 
@@ -790,8 +790,8 @@ Every `error` code protocol 13 answers; protocol 13 adds `visual_binding_require
 | `control_surface_unavailable` | No ownership badge is running for a mutation on a bound window: on Linux, `compux-indicator-x11` is not beside the helper, or it exited (§1.2). |
 | `ax_binding_unavailable` | The bound window has no accessibility element to list from. At a semantic `select_target`, none or several of the application's accessibility windows match the window, and nothing is bound; on a semantic binding, its accessibility window refuses to answer or does not answer in time: the grant withdrawn, or the application hung (§10.2). |
 | `visual_binding_required` | A request naming a semantic binding that needs a picture of the window, a point in one, or the person's pointer and keys (§10.2). Nothing captured, nothing sent. |
-| `semantic_binding_unavailable` | A semantic `select_target` or `windows` where no window can be bound semantic: X11, and every Linux session that binds no window, which answers a semantic `select_target` `target_binding_unavailable` instead (§10.2). |
-| `target_binding_unavailable` | Linux: `select_target` on a session that can bind no window (any but X11's), on an X11 window that names no process (`_NET_WM_PID`), or on one whose process or title is no longer what `windows` listed. |
+| `semantic_binding_unavailable` | Linux: a semantic `select_target` or `windows` on X11, which binds a window visual only (§10.2). |
+| `target_binding_unavailable` | Linux: `select_target`, or a semantic `windows`, on a session that can bind no window (any but X11's); `select_target` on an X11 window that names no process (`_NET_WM_PID`), or on one whose process or title is no longer what `windows` listed. |
 
 **Controls**
 
@@ -1157,21 +1157,23 @@ verb: the refusal names what needed a picture, and says to work by control or se
  "receipt":{"dispatch":"sent","input_method":"ax","target_mode":"semantic",…}}
 ```
 
-`mode` is `unknown_field` on every action but `select_target` and `windows`: a request on a bound window is held to
-the mode it was bound in, and naming one there would read as a switch that does not happen. A semantic binding holds
-only the requests that name it: one with no `target_id` is the display-level path, as before, whatever is bound. What
-was listed under a semantic binding is that binding's alone: the listing, named as an `observation_id`, and every
-reference in it serve only a request naming the same `target_id`. A request naming none would reach those controls
-at the display, with the person's pointer, and one naming the window bound again was never shown them, so either is
-`stale_element`, nothing sent. Listings made at the display or under a visual binding are used as before.
+`mode` is `unknown_field` on every action but `select_target` and `windows`, whatever value it holds: a request on a
+bound window is held to the mode it was bound in, and naming one there would read as a switch that does not happen. A
+semantic binding holds only the requests that name it: one with no `target_id` is the display-level path, as before,
+whatever is bound. What was listed under a semantic binding is that binding's alone: the listing, named as an
+`observation_id`, and every reference in it serve only a request naming the same `target_id`. A request naming none
+would reach those controls at the display, with the person's pointer, and one naming the window bound again was never
+shown them, so either is `stale_element`, nothing sent. Listings made at the display or under a visual binding are
+used as before.
 
 **Listing for a semantic binding.** `windows` takes `mode` too. Without it, or with `"visual"`, it is the listing
 protocol 11 had, rows with a `region` on one display and an observation. With `"semantic"` it lists from the window
 server alone, the listing `select_target` binds from: the on-screen windows a person works in, of every display,
 front to back, at most 40. A row is `id`, `app`, `title`, `focused` and `identity`, with no `region`, and the reply has
 no `observation_id`: no display is read and nothing is captured. Its identities are read as any listing's are
-(§10.1), within the same wait, and a Stop ends it `cancelled`. A semantic listing that names a `display` is
-`invalid_argument`.
+(§10.1), within the same wait, and a Stop ends it `cancelled`. A window server that will not list its windows is
+answered as the visual listing answers it, a code that begins `enumerate windows:`. A semantic listing, or a semantic
+`select_target`, that names a `display` is `invalid_argument`, and nothing is bound; `"display":null` names none.
 
 ```json
 {"type":"request","request_id":"w1","action":"windows","mode":"semantic"}
@@ -1184,5 +1186,5 @@ no `observation_id`: no display is read and nothing is captured. Its identities 
 `semantic_binding_unavailable`, and the window manager is not asked: what proves an X11 binding is still the window
 bound (the watch on its destruction, its id given to another window, its process read again once watched, §1.2)
 lives in its Composite stream, and a binding with no stream could not tell its window from the next one given its
-id. On a Linux session that binds no window, a semantic `select_target` is `target_binding_unavailable`, as every
-selection there is, and a semantic `windows` is `semantic_binding_unavailable`.
+id. On a Linux session that binds no window at all, a semantic `select_target` and a semantic `windows` are both
+`target_binding_unavailable`, as every selection there is.

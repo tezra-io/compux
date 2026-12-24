@@ -904,17 +904,34 @@ fn pixel_need(request: &wire::Request) -> Option<&'static str> {
     (request.check == wire::Check::Image).then_some("screenshot")
 }
 
-/// What a request needs that only a picture of a window, or the person's own
-/// pointer and keys, can give it: a pixel verb (a click by reference still moves
-/// the pointer), the point `inspect` reads, `type` at the focus, an image check, or
-/// a `region` of an image.
+/// What a semantic binding serves (protocol 13): its controls listed, a wait on
+/// them, and the verbs that act on one by reference through the accessibility
+/// API, `type` included only by reference. Nothing else is served.
+const SEMANTIC_ACTIONS: [&str; 10] = [
+    "elements",
+    "wait_for",
+    "press",
+    "set_value",
+    "focus",
+    "select",
+    "toggle",
+    "expand",
+    "collapse",
+    "scroll_to",
+];
+
+/// What a request needs that a semantic binding does not serve, by name: any
+/// action it is not classified to serve ([`SEMANTIC_ACTIONS`]), `type` at the
+/// focus, or on one it serves an image check or a `region` of an image. Each needs
+/// a picture of the window, a point in one, or the person's own pointer and keys
+/// (a click by reference still moves the pointer).
 fn picture_need(request: &wire::Request) -> Option<&str> {
     let action = request.action.as_str();
-    if PIXEL_ACTIONS.contains(&action) || POINT_ACTIONS.contains(&action) {
-        return Some(action);
-    }
     if action == "type" && request.element_ref.is_none() {
         return Some("type at the focus");
+    }
+    if action != "type" && !SEMANTIC_ACTIONS.contains(&action) {
+        return Some(action);
     }
     if request.check == wire::Check::Image {
         return Some("an image check");
@@ -2315,9 +2332,25 @@ fn select_target(
         )
     })?;
 
-    // A session that can bind no window says so by name, before anything is read.
-    if !targets_supported(&worker.pixels) {
-        return Err(Failure::new(
+    // A session that cannot bind the window says so by name, before anything is
+    // read.
+    if let Some(refusal) = unbindable(mode, &worker.pixels) {
+        return Err(refusal);
+    }
+
+    match mode {
+        wire::Mode::Semantic => select_semantic(window_id, request, gate, emitter, worker),
+        wire::Mode::Visual => select_visual(window_id, request, gate, emitter, worker),
+    }
+}
+
+/// Why no window can be bound in `mode` on this session, where none can: no window
+/// at all first, as every selection is told, then X11's rule that a window is
+/// bound visual only. A semantic listing asks the same question, so it answers as
+/// a semantic selection does.
+fn unbindable(mode: wire::Mode, pixels: &Pixels) -> Option<Failure> {
+    if !targets_supported(pixels) {
+        return Some(Failure::new(
             "target_binding_unavailable",
             "no window can be bound on this session: compux binds a window only on X11, where \
              the window manager says which window is which; work by control (`elements` and the \
@@ -2325,23 +2358,36 @@ fn select_target(
                 .to_string(),
         ));
     }
-
     match mode {
-        wire::Mode::Semantic => select_semantic(window_id, gate, emitter, worker),
-        wire::Mode::Visual => select_visual(window_id, request, gate, emitter, worker),
+        wire::Mode::Semantic if !semantic_targets(pixels) => Some(semantic_unavailable()),
+        wire::Mode::Semantic | wire::Mode::Visual => None,
+    }
+}
+
+/// A semantic binding, and the listing it is chosen from, are no place on any
+/// screen, so a request for either that names a display is refused rather than
+/// read or dropped. A null `display` names none.
+fn names_no_display(req: &Value) -> Result<(), Failure> {
+    match req.get("display") {
+        None | Some(Value::Null) => Ok(()),
+        Some(_display) => Err(Failure::new(
+            "invalid_argument",
+            "mode semantic names no display: a semantic binding, and the listing it is chosen \
+             from, are no place on any screen, so no display is read for either"
+                .to_string(),
+        )),
     }
 }
 
 /// A semantic binding: nothing captured, no display read, no observation minted.
 fn select_semantic(
     window_id: u32,
+    request: &wire::Request,
     gate: &Gate,
     emitter: &capture::Emitter,
     worker: &mut Worker,
 ) -> Result<Value, Failure> {
-    if !semantic_targets(&worker.pixels) {
-        return Err(semantic_unavailable());
-    }
+    names_no_display(&request.body)?;
 
     let (generation, id) = next_binding(worker);
     let target = target::select_semantic(
@@ -2366,14 +2412,14 @@ fn select_semantic(
     Ok(payload)
 }
 
-/// The refusal of a semantic binding, or a listing for one, where none can be made.
+/// The refusal of a semantic binding, or a listing for one, on X11: the one
+/// session that binds a window, but only visual.
 fn semantic_unavailable() -> Failure {
     Failure::new(
         "semantic_binding_unavailable",
-        "no window can be bound semantic on this session: a semantic binding proves its window is \
-         the one bound without a picture of it, and on X11 that proof lives in the window's frame \
-         stream; select it with mode visual where `hello` offers that mode, or work by control at \
-         the application in front"
+        "no window is bound semantic on X11: what proves a bound window is still the one bound \
+         lives in its frame stream, and a semantic binding has none; select it with mode visual, \
+         or work by control at the application in front"
             .to_string(),
     )
 }
@@ -5423,19 +5469,17 @@ fn windows(request: &wire::Request, gate: &Gate, worker: &mut Worker) -> Result<
 /// `region` and the reply has no observation: nothing in it is a place on the
 /// screen, so no display is read and nothing is captured to measure one.
 fn semantic_windows(req: &Value, gate: &Gate, worker: &Worker) -> Result<Value, Failure> {
-    if !semantic_targets(&worker.pixels) {
-        return Err(semantic_unavailable());
+    if let Some(refusal) = unbindable(wire::Mode::Semantic, &worker.pixels) {
+        return Err(refusal);
     }
-    if req.get("display").is_some() {
-        return Err(Failure::new(
-            "invalid_argument",
-            "a semantic listing names no display: it lists the windows of every display, and no \
-             place on any of them"
-                .to_string(),
-        ));
-    }
+    names_no_display(req)?;
 
-    let listed = worker.windows.list().map_err(target::unavailable)?;
+    // Refused in the visual listing's words (`listed_windows`): the request names
+    // no binding, so this is no binding that went away.
+    let listed = worker
+        .windows
+        .list()
+        .map_err(|reason| Failure::from(format!("enumerate windows: {reason}")))?;
     let front = window_server::front_window(&listed).map(|window| window.id);
     let rows = listed
         .iter()
@@ -12667,6 +12711,16 @@ mod tests {
         assert_eq!(session.launcher.stops(), 1, "the badge came down");
 
         assert_eq!(session.pictures(), (0, 0, 0));
+        // And the counters count: a picture of the display, asked for once nothing
+        // is bound, is captured, encoded and attached.
+        let display = session.serve(json!({"action": "screenshot"}));
+        assert_eq!(display["ok"], json!(true), "{display}");
+        let (captured, encoded, attached) = session.pictures();
+        assert!(
+            captured > 0 && encoded > 0 && attached > 0,
+            "{:?}",
+            session.pictures()
+        );
     }
 
     // What needs a picture of the window, a point in one, or the person's own
@@ -12717,6 +12771,46 @@ mod tests {
         ] {
             assert_eq!(named(body.clone()), None, "{body}");
         }
+    }
+
+    // A semantic binding serves what it was classified to serve and nothing else.
+    // Every action that can name a window is classified here, so one added later
+    // fails this test until it is; until then a semantic binding refuses it.
+    #[test]
+    fn every_action_that_names_a_window_is_classified_for_a_semantic_binding() {
+        let classified: [(&str, Option<&str>); 21] = [
+            ("screenshot", Some("screenshot")),
+            ("elements", None),
+            ("inspect", Some("inspect")),
+            ("left_click", Some("left_click")),
+            ("right_click", Some("right_click")),
+            ("double_click", Some("double_click")),
+            ("mouse_move", Some("mouse_move")),
+            ("left_click_drag", Some("left_click_drag")),
+            ("scroll", Some("scroll")),
+            ("type", Some("type at the focus")),
+            ("key", Some("key")),
+            ("paste", Some("paste")),
+            ("press", None),
+            ("set_value", None),
+            ("focus", None),
+            ("select", None),
+            ("toggle", None),
+            ("expand", None),
+            ("collapse", None),
+            ("scroll_to", None),
+            ("wait_for", None),
+        ];
+
+        for action in wire::TARGETABLE_ACTIONS {
+            let Some((_, answer)) = classified.iter().find(|(named, _)| *named == action) else {
+                panic!("{action} can name a window and is not classified for a semantic binding");
+            };
+            let request = request_for(&json!({"action": action, "target_id": "t1"}));
+            assert_eq!(picture_need(&request), *answer, "{action}");
+        }
+        let unclassified = request_for(&json!({"action": "swipe", "target_id": "t1"}));
+        assert_eq!(picture_need(&unclassified), Some("swipe"));
     }
 
     // Whatever needs a picture of the window or a point in one is refused by name
@@ -12991,6 +13085,57 @@ mod tests {
         assert!(session.app.performed().is_empty());
     }
 
+    // A semantic selection, like the listing it is made from, names no display: a
+    // null one is none, and any other is refused rather than read or dropped.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_semantic_selection_and_listing_name_no_display() {
+        let mut session = Semantic::new();
+        for body in [
+            json!({"action": "windows", "mode": "semantic", "display": 1}),
+            json!({"action": "select_target", "window_id": 20, "mode": "semantic",
+                   "display": 1}),
+        ] {
+            let refused = session.serve(body.clone());
+            assert_eq!(
+                refused["error"],
+                json!("invalid_argument"),
+                "{body}: {refused}"
+            );
+            let detail = refused["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("names no display"), "{detail}");
+        }
+        assert!(session.worker.target.is_none(), "nothing bound");
+
+        let listed = session.serve(json!({"action": "windows", "mode": "semantic",
+                                          "display": null}));
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        let selected = session.serve(json!({
+            "action": "select_target", "window_id": 20, "mode": "semantic", "display": null
+        }));
+        assert_eq!(selected["ok"], json!(true), "{selected}");
+        assert_eq!(session.pictures(), (0, 0, 0));
+    }
+
+    // A window server that will not list its windows is said as the visual listing
+    // says it, and never as a binding that went away: the request named none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_refused_semantic_listing_answers_as_the_visual_one_does() {
+        let mut session = Semantic::new();
+        session
+            .listed
+            .refuses("the window server refused the window listing");
+
+        let refused = session.serve(json!({"action": "windows", "mode": "semantic"}));
+
+        assert_eq!(
+            refused["error"],
+            json!("enumerate windows: the window server refused the window listing"),
+            "{refused}"
+        );
+    }
+
     // The handshake says which modes a window can be bound in here.
     #[cfg(target_os = "macos")]
     #[test]
@@ -13063,6 +13208,33 @@ mod tests {
         }
         assert_eq!(windows.calls(), 0);
         assert!(worker.target.is_none());
+    }
+
+    // A session that binds no window answers a semantic selection and a semantic
+    // listing alike, as it answers every selection: no window is bound here in
+    // either mode. The window server is not asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_linux_off_x11_a_semantic_selection_and_listing_answer_alike() {
+        let gate = Gate::new("boot-test".to_string(), Arc::new(SystemClock::new()));
+        let mut worker = idle_worker(&gate);
+        let windows = window_server::Recorder::new(Vec::new());
+        worker.windows = windows.clone();
+
+        for body in [
+            json!({"action": "select_target", "window_id": 20, "mode": "semantic"}),
+            json!({"action": "windows", "mode": "semantic"}),
+        ] {
+            let refused = handle(
+                &request_for(&body),
+                &gate,
+                &capture::Emitter::new(),
+                &mut worker,
+            )
+            .expect_err("no window is bound here");
+            assert_eq!(refused.code, "target_binding_unavailable", "{body}");
+        }
+        assert_eq!(windows.calls(), 0);
     }
 
     // The handshake offers the new verbs exactly where controls can be read.

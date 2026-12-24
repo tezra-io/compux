@@ -130,7 +130,7 @@ pub fn takes_an_observation(action: &str) -> bool {
 /// is how a target is found in the first place; `wait`, `wait_for_change` and the
 /// two target verbs have no window to name. Mirrors `Compux.Protocol`'s
 /// `@targetable` exactly; a test pins the two lists together.
-const TARGETABLE_ACTIONS: [&str; 21] = [
+pub const TARGETABLE_ACTIONS: [&str; 21] = [
     "screenshot",
     "elements",
     "inspect",
@@ -719,22 +719,20 @@ fn binding(value: &Value, action: &str) -> Result<Option<String>, String> {
 /// The mode a request binds a window in, or lists windows for (protocol 13).
 /// `select_target` must name one, because what may be done in somebody's window is
 /// decided where it is bound and never by a default; `windows` may, and lists for
-/// a visual binding where it does not.
+/// a visual binding where it does not. The action is matched before the value is
+/// read: on any other action a `mode` is a field it does not take, whatever it
+/// holds.
 fn binding_mode(value: &Value, action: &str) -> Result<Option<Mode>, Refused> {
-    let named = value
-        .get("mode")
-        .map(Mode::read)
-        .transpose()
-        .map_err(|detail| ("invalid_argument", detail))?;
-
-    match (action, named) {
+    match (action, value.get("mode")) {
+        ("select_target" | "windows", Some(named)) => Mode::read(named)
+            .map(Some)
+            .map_err(|detail| ("invalid_argument", detail)),
         ("select_target", None) => Err((
             "invalid_argument",
             "select_target needs mode: \"semantic\" to work in the window by its controls \
              alone, or \"visual\" to work in its pixels too"
                 .to_string(),
         )),
-        ("select_target" | "windows", named) => Ok(named),
         (_, None) => Ok(None),
         (_, Some(_)) => Err((
             "unknown_field",
@@ -1862,9 +1860,16 @@ mod tests {
         }
 
         for action in ["elements", "screenshot", "key", "release_target"] {
-            let refused = parse(&line(action, r#","mode":"semantic""#)).expect_err(action);
-            assert_eq!(refused.error, "unknown_field", "{action}");
-            assert!(refused.detail.contains("mode"), "{}", refused.detail);
+            for named in [r#""semantic""#, r#""pixels""#, "true"] {
+                let fields = format!(r#","mode":{named}"#);
+                let refused = parse(&line(action, &fields)).expect_err(action);
+                assert_eq!(refused.error, "unknown_field", "{action} {named}");
+                assert!(
+                    refused.detail.contains("takes no mode"),
+                    "{}",
+                    refused.detail
+                );
+            }
         }
     }
 
