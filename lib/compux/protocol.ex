@@ -318,8 +318,8 @@ defmodule Compux.Protocol do
   where the helper proved none (on X11, always). Not the helper's own identity,
   which the handshake reads (`Compux.Transport.identity/1`). A
   policy treats `nil` as unknown, never as a match. An identity always has
-  Apple's anchor (`"apple"`) or a team behind it, so its `"bundle_id"` was sealed
-  by Apple or by that team. Any other shape, one neither vouches for, or a reply
+  Apple's anchor (`"apple"`) or a team Apple vouches for behind it (PROTOCOL.md
+  §10.1), so its `"bundle_id"` was sealed by Apple or by that team. Any other shape, one neither vouches for, or a reply
   without the field, is `{:error, reason}`: nothing is read in part.
   """
   @spec app_identity(map()) :: {:ok, app_identity() | nil} | {:error, String.t()}

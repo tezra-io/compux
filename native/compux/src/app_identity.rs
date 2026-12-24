@@ -13,7 +13,8 @@
 //! `_NET_WM_PID` and `WM_CLASS` are properties a client writes on its own window,
 //! so [`Unproven`] answers nothing for every process. Above the seam,
 //! [`AppIdentity::proved_by`] decides what a signature proves, the same for every
-//! platform: only what Apple's anchor or a team vouches for. [`Reader`] sits there:
+//! platform: only what Apple's anchor or a team Apple vouches for
+//! ([`team_requirement`]) backs. [`Reader`] sits there:
 //! each distinct process read once, all at the same time, and none waited on
 //! past its budget or the request's deadline; a Stop ends the wait. It is tested
 //! against [`Scripted`].
@@ -47,6 +48,9 @@ const MAX_RUNNING_READS: usize = 64;
 /// The longest bundle or team id taken, in bytes.
 const MAX_ID_BYTES: usize = 255;
 
+/// A team id's length: Apple's are ten characters, A–Z and 0–9.
+const TEAM_ID_LEN: usize = 10;
+
 /// What a valid code signature says about the process running it, as the OS
 /// reads it. Whether that proves who the process is, [`AppIdentity::proved_by`]
 /// decides.
@@ -55,7 +59,9 @@ pub struct Signature {
     /// The bundle identifier in the Info.plist the signature seals; `None` for
     /// code that is no bundle (a command-line tool).
     pub bundle_id: Option<String>,
-    /// The signing team; `None` for Apple's own code and for an ad-hoc signature.
+    /// The signing team, only where Apple vouches for it ([`team_requirement`]);
+    /// `None` for Apple's own code, for an ad-hoc signature, and for any team a
+    /// certificate claims that Apple did not issue it to.
     pub team_id: Option<String>,
     /// The code satisfies `anchor apple`: Apple signed it as its own, as it signs
     /// the system's applications. A Mac App Store or Developer ID signature does
@@ -75,8 +81,9 @@ impl AppIdentity {
     ///
     /// Apple's anchor or a team must vouch for it. An ad-hoc signature is valid
     /// and seals whatever bundle id its author typed, so with neither the bundle
-    /// id is that author's word and nothing is proved; any identity's bundle id
-    /// was sealed by Apple or by a team Apple issued a certificate to.
+    /// id is that author's word and nothing is proved. A [`Signature`] carries a
+    /// team only where Apple vouches for it ([`vouched_team`]), so any identity's
+    /// bundle id was sealed by Apple or by a team Apple issued a certificate to.
     ///
     /// An id must be one an identifier can be: not empty, at most
     /// [`MAX_ID_BYTES`], and printable ASCII only (no space, newline or control).
@@ -93,6 +100,50 @@ impl AppIdentity {
 
 fn identifier(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_BYTES && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// The code requirement under which Apple vouches for `team_id`, or `None` for
+/// an id that is no team id: exactly [`TEAM_ID_LEN`] characters, A–Z and 0–9
+/// only, so nothing else ever reaches the requirement language.
+///
+/// The code must chain to Apple's root (`anchor apple generic`), and its leaf
+/// certificate must be either one Apple issued to that team, whose subject OU
+/// names it (Developer ID, and Apple's development and distribution
+/// certificates), or Apple's own Mac App Store signing certificate (marker
+/// 1.2.840.113635.100.6.1.9), which signs the app Apple published under the
+/// team id it seals. A certificate anyone can make for themselves, whatever its
+/// OU claims, chains to no Apple root; an ad-hoc signature has no certificate
+/// at all, so it satisfies neither and needs no check of its own.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn team_requirement(team_id: &str) -> Option<String> {
+    let team = team_id.len() == TEAM_ID_LEN
+        && team_id
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
+    team.then(|| {
+        format!(
+            "anchor apple generic and (certificate leaf[field.1.2.840.113635.100.6.1.9] or \
+             certificate leaf[subject.OU] = \"{team_id}\")"
+        )
+    })
+}
+
+/// The team a signature names, as far as Apple vouches for it: kept where the
+/// code satisfies [`team_requirement`], dropped where it does not or the id is no
+/// team id, and `None`, nothing proved, where `satisfies` could not say. A failed
+/// check is never read as vouched.
+///
+/// `satisfies` answers whether the code meets a requirement: `Some(false)` for
+/// valid code that does not (`errSecCSReqFailed`), `None` for any other failure.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn vouched_team(
+    team_id: Option<String>,
+    satisfies: impl FnOnce(&str) -> Option<bool>,
+) -> Option<Option<String>> {
+    let Some(requirement) = team_id.as_deref().and_then(team_requirement) else {
+        return Some(None);
+    };
+    Some(satisfies(&requirement)?.then_some(team_id).flatten())
 }
 
 /// The wire's `identity` (PROTOCOL.md §10): all three fields, or `null` where
@@ -280,6 +331,10 @@ fn locked(reading: &Mutex<HashSet<i32>>) -> MutexGuard<'_, HashSet<i32>> {
 /// under, so a binary replaced on disk since the process started is not valid.
 /// Every check is told to use no network: the helper makes no network request,
 /// and a revocation check that waits on one would hold the reply for seconds.
+/// The team the signing information names is reported only once the code also
+/// satisfies the requirement under which Apple vouches for it
+/// ([`super::team_requirement`]): validity alone accepts a certificate anyone made,
+/// whatever team its OU claims.
 #[cfg(target_os = "macos")]
 pub mod mac {
     use super::{Signature, Signatures};
@@ -337,9 +392,12 @@ pub mod mac {
                 }
                 let apple = satisfies(&code, APPLE)?;
                 let information = signing_information(&code)?;
+                let team_id = super::vouched_team(team_id(&information), |requirement| {
+                    satisfies(&code, requirement)
+                })?;
                 Some(Signature {
                     bundle_id: bundle_id(&information),
-                    team_id: team_id(&information),
+                    team_id,
                     apple,
                 })
             }
@@ -449,6 +507,39 @@ pub mod mac {
                 "ad hoc"
             );
             assert_eq!(Real.signature(-1), None);
+        }
+
+        // The process every Mac runs, signed by Apple as its own: launchd. Apple's
+        // anchor vouches for it, with no team, so it proves an identity.
+        #[test]
+        fn launchd_is_read_as_apples_own() {
+            let launchd = Real.signature(1).expect("launchd's signature is read");
+
+            assert!(launchd.apple, "{launchd:?}");
+            assert_eq!(launchd.team_id, None, "{launchd:?}");
+            assert!(crate::app_identity::AppIdentity::proved_by(launchd).is_some());
+        }
+
+        // The team requirement compiles, and code no team signed fails it as unmet,
+        // never as an error: launchd, Apple's own, and on Apple silicon this
+        // linker-signed test binary, which has no certificate at all.
+        #[test]
+        fn code_no_team_signed_does_not_meet_a_teams_requirement() {
+            let requirement =
+                crate::app_identity::team_requirement("A1B2C3D4E5").expect("a team id");
+            let mut pids = vec![1];
+            if cfg!(target_arch = "aarch64") {
+                pids.push(std::process::id() as i32);
+            }
+
+            for pid in pids {
+                let code = unsafe { guest(pid) }.expect("its code is found");
+                assert_eq!(
+                    unsafe { satisfies(&code, &requirement) },
+                    Some(false),
+                    "pid {pid}"
+                );
+            }
         }
     }
 }
@@ -772,6 +863,63 @@ mod tests {
 
         assert_eq!(identities[&7], None);
         assert_eq!(identities[&8], proved("com.example.notes"));
+    }
+
+    // Only a team id reaches the requirement language: ten characters, A-Z and
+    // 0-9. Anything that could close the quote or start another clause is
+    // refused, and a team id is quoted exactly as read.
+    #[test]
+    fn only_a_team_id_reaches_the_requirement_language() {
+        assert_eq!(
+            team_requirement("EQHXZ8M8AV").as_deref(),
+            Some(
+                "anchor apple generic and (certificate leaf[field.1.2.840.113635.100.6.1.9] \
+                 or certificate leaf[subject.OU] = \"EQHXZ8M8AV\")"
+            )
+        );
+        for refused in [
+            "",
+            "EQHXZ8M8A",
+            "EQHXZ8M8AVX",
+            "eqhxz8m8av",
+            "EQHXZ8M8A\"",
+            "EQHXZ8 8AV",
+            "EQHXZ8\\8AV",
+            "EQHXZ8M8\u{c9}",
+            "\") or tr",
+        ] {
+            assert_eq!(team_requirement(refused), None, "{refused:?}");
+        }
+    }
+
+    // A team is kept only where the code meets Apple's requirement for it, and
+    // dropped where it does not or the id is no team id (the requirement is then
+    // never asked); where the check could not say, nothing is proved. A
+    // signature whose team was dropped proves nothing.
+    #[test]
+    fn a_team_apple_does_not_vouch_for_proves_nothing() {
+        let team = || Some("A1B2C3D4E5".to_string());
+        let never = |_: &str| -> Option<bool> { panic!("no team id, so nothing is asked") };
+
+        assert_eq!(vouched_team(team(), |_| Some(true)), Some(team()));
+        assert_eq!(vouched_team(team(), |_| Some(false)), Some(None));
+        assert_eq!(vouched_team(team(), |_| None), None, "never vouched");
+        assert_eq!(vouched_team(None, never), Some(None));
+        assert_eq!(
+            vouched_team(Some("A1B2C3D4E\"".to_string()), never),
+            Some(None)
+        );
+
+        let unmet = vouched_team(team(), |requirement| {
+            assert!(requirement.ends_with("= \"A1B2C3D4E5\")"), "{requirement}");
+            Some(false)
+        });
+        let claimed = Signature {
+            bundle_id: Some("com.example.notes".to_string()),
+            team_id: unmet.flatten(),
+            apple: false,
+        };
+        assert_eq!(AppIdentity::proved_by(claimed), None);
     }
 
     #[test]
