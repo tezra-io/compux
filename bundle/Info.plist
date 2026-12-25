@@ -17,8 +17,9 @@
   The display name is "Fermix Computer Use", deliberately DISTINCT from the FermixPet
   companion (bundle id io.tezra.FermixPet), which also displays as "Fermix". Both being
   named plain "Fermix" made them indistinguishable in System Settings privacy panes
-  (same name, same icon) — do NOT rename this back to "Fermix". The icon is shared on
-  purpose so both still read as part of Fermix; only the name disambiguates.
+  (same name, same icon) — do NOT rename this back to "Fermix". The icon is the Fermix
+  pet at its laptop: still the pet, so it reads as part of Fermix, but no longer the
+  app's own picture, so the name and the icon both tell the two rows apart.
 -->
 <plist version="1.0">
 <dict>
@@ -26,7 +27,7 @@
   <key>CFBundleName</key><string>Fermix Computer Use</string>
   <key>CFBundleDisplayName</key><string>Fermix Computer Use</string>
   <key>CFBundleExecutable</key><string>compux</string>
-  <key>CFBundleIconFile</key><string>Fermix</string>
+  <key>CFBundleIconFile</key><string>FermixComputerUse</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleShortVersionString</key><string>__VERSION__</string>
