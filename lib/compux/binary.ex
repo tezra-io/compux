@@ -41,9 +41,10 @@ defmodule Compux.Binary do
   @connect_timeout_ms 15_000
   @download_timeout_ms 120_000
 
-  # The deepest `prune/1` walks into a version's folder. A download is five deep
-  # (`<target>/<bundle>/Contents/MacOS/compux`); anything past this is refused, not walked.
-  @max_prune_depth 16
+  # The deepest the bundle delete (`prune/1`, and replacing a bundle) walks. A download
+  # is five deep (`<target>/<bundle>/Contents/MacOS/compux`); past this the delete
+  # stops with `:too_deep`, and what it had already removed stays removed.
+  @max_remove_depth 16
 
   @checksum_file Path.expand(Path.join([__DIR__, "..", "..", "checksum-compux.exs"]))
   @external_resource @checksum_file
@@ -134,10 +135,10 @@ defmodule Compux.Binary do
   An entry `prune/1` could not remove, and why. In the first two reasons, `path` is
   the file or folder inside the entry that refused:
 
-    * `{:app_management_denied, path, posix}` for `:eperm`/`:eacces` (deleting a
-      registered, signed `.app` is guarded by macOS App Management);
-    * `{:remove_failed, path, reason}` for any other refusal, including `:too_deep`
-      for a tree deeper than any download;
+    * `{:app_management_denied, path, posix}` for `:eperm`/`:eacces` on macOS
+      (deleting a registered, signed `.app` is guarded by App Management);
+    * `{:remove_failed, path, reason}` for any other refusal, and for every refusal
+      on another system, including `:too_deep` for a tree deeper than any download;
     * `{:stat_failed, reason}` when the entry itself could not be read;
     * `{:list_failed, reason}` when `cache_dir` could not be listed.
   """
@@ -155,19 +156,23 @@ defmodule Compux.Binary do
 
   `:cache_dir` is required (`ArgumentError` without it): the shared default user
   cache may hold a version another consumer pins, so it is never pruned implicitly.
+  The `:compux` application must be loaded (`ArgumentError` otherwise): its version
+  is the one kept.
 
   Returns `{:ok, removed_paths}`, `{:ok, []}` for an empty or missing dir, or, when
   any removal fails, `{:error, %{removed: removed_paths, failed: failures}}` (see
-  `t:prune_failure/0`). It does not raise on an I/O error.
+  `t:prune_failure/0`). Anything already gone, removed meanwhile by another process,
+  is not a failure. It does not raise on an I/O error.
   """
   @spec prune(keyword()) ::
           {:ok, [String.t()]}
           | {:error, %{removed: [String.t()], failed: [prune_failure()]}}
   def prune(opts) when is_list(opts) do
     cache_dir = prune_cache_dir!(opts)
+    current = loaded_version!()
 
     case File.ls(cache_dir) do
-      {:ok, names} -> prune_versions(cache_dir, names)
+      {:ok, names} -> prune_versions(cache_dir, names, current)
       {:error, :enoent} -> {:ok, []}
       {:error, reason} -> {:error, %{removed: [], failed: [{cache_dir, {:list_failed, reason}}]}}
     end
@@ -185,9 +190,21 @@ defmodule Compux.Binary do
     end
   end
 
-  defp prune_versions(cache_dir, names) do
-    current = version()
+  # Unloaded, the version reads "" and every version folder, the current one
+  # included, would look like another's.
+  defp loaded_version! do
+    case version() do
+      "" ->
+        raise ArgumentError,
+              "Compux.Binary.prune/1 needs the :compux application loaded: its own " <>
+                "version is the one kept"
 
+      current ->
+        current
+    end
+  end
+
+  defp prune_versions(cache_dir, names, current) do
     outcomes =
       names
       |> Enum.filter(&other_version?(&1, current))
@@ -210,41 +227,48 @@ defmodule Compux.Binary do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :directory}} -> remove_version_dir(path)
       {:ok, %File.Stat{}} -> :skipped
+      {:error, :enoent} -> :skipped
       {:error, reason} -> {:failed, {path, {:stat_failed, reason}}}
     end
   end
 
   defp remove_version_dir(path) do
     case remove_dir(path, 0) do
-      :ok ->
-        {:removed, path}
-
-      {:error, posix, file} when posix in [:eperm, :eacces] ->
-        {:failed, {path, {:app_management_denied, file, posix}}}
-
-      {:error, reason, file} ->
-        {:failed, {path, {:remove_failed, file, reason}}}
+      :ok -> {:removed, path}
+      {:error, reason, file} -> {:failed, {path, removal_failure(file, reason)}}
     end
   end
+
+  # App Management is macOS's gate; anywhere else the same refusal is a plain one.
+  defp removal_failure(file, posix) when posix in [:eperm, :eacces] do
+    if :os.type() == {:unix, :darwin},
+      do: {:app_management_denied, file, posix},
+      else: {:remove_failed, file, posix}
+  end
+
+  defp removal_failure(file, reason), do: {:remove_failed, file, reason}
 
   # Depth-first, stopping at the first refusal and naming the file that refused.
   # `File.rm_rf/1` carries on past a refusal and reports only its top folder as not
   # empty, which would hide an App Management denial inside a bundle. lstat again:
   # a symlink inside is removed, never followed.
-  defp remove_tree(path, depth) when depth > @max_prune_depth, do: {:error, :too_deep, path}
+  defp remove_tree(path, depth) when depth > @max_remove_depth, do: {:error, :too_deep, path}
 
   defp remove_tree(path, depth) do
     case File.lstat(path) do
       {:ok, %File.Stat{type: :directory}} -> remove_dir(path, depth)
-      {:ok, %File.Stat{}} -> path_result(File.rm(path), path)
-      {:error, reason} -> {:error, reason, path}
+      {:ok, %File.Stat{}} -> removed(File.rm(path), path)
+      {:error, reason} -> removed({:error, reason}, path)
     end
   end
 
   defp remove_dir(path, depth) do
-    with {:ok, names} <- path_result(File.ls(path), path),
-         :ok <- remove_children(path, names, depth) do
-      path_result(File.rmdir(path), path)
+    case File.ls(path) do
+      {:ok, names} ->
+        with :ok <- remove_children(path, names, depth), do: removed(File.rmdir(path), path)
+
+      {:error, reason} ->
+        removed({:error, reason}, path)
     end
   end
 
@@ -257,9 +281,10 @@ defmodule Compux.Binary do
     end)
   end
 
-  defp path_result(:ok, _path), do: :ok
-  defp path_result({:ok, value}, _path), do: {:ok, value}
-  defp path_result({:error, reason}, path), do: {:error, reason, path}
+  # Already gone (another process removed it meanwhile) is removed.
+  defp removed(:ok, _path), do: :ok
+  defp removed({:error, :enoent}, _path), do: :ok
+  defp removed({:error, reason}, path), do: {:error, reason, path}
 
   # --- internals ------------------------------------------------------------
 
@@ -429,7 +454,6 @@ defmodule Compux.Binary do
   defp remove_existing(path) do
     case remove_tree(path, 0) do
       :ok -> :ok
-      {:error, :enoent, ^path} -> :ok
       {:error, reason, _file} -> {:error, reason}
     end
   end

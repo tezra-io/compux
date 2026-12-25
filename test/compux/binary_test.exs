@@ -341,8 +341,48 @@ defmodule Compux.BinaryTest do
       assert File.read!(outside_file) == "outside"
     end
 
+    test "a symlink inside a version folder is removed as a link, never followed",
+         %{tmp: tmp} do
+      outside =
+        Path.join(System.tmp_dir!(), "compux-outside-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf(outside) end)
+      outside_file = Path.join(outside, "keep")
+      File.mkdir_p!(outside)
+      File.write!(outside_file, "outside")
+
+      gone = cached_version(tmp, "0.12.0")
+      inside = Path.join([gone, "macos-aarch64", "Fermix Computer Use.app", "Contents"])
+      :ok = File.ln_s(outside, Path.join(inside, "dir-link"))
+      :ok = File.ln_s(outside_file, Path.join(inside, "file-link"))
+      :ok = File.ln_s(Path.join(outside, "missing"), Path.join(inside, "dangling-link"))
+      :ok = File.ln_s(inside, Path.join(inside, "loop-link"))
+
+      assert {:ok, [^gone]} = Binary.prune(cache_dir: tmp)
+      refute File.exists?(gone)
+      assert File.read!(outside_file) == "outside"
+      assert File.ls!(outside) == ["keep"]
+    end
+
     test "raises without :cache_dir: the shared default cache is never pruned" do
       assert_raise ArgumentError, fn -> Binary.prune([]) end
+    end
+
+    # Its own version decides what to keep. Unloaded, the version reads empty and
+    # every version folder, the current one included, would look like another's.
+    test "raises when :compux is not loaded, and removes nothing", %{tmp: tmp} do
+      kept = cached_version(tmp, "0.12.0")
+      started? = List.keymember?(Application.started_applications(), :compux, 0)
+      if started?, do: :ok = Application.stop(:compux)
+      :ok = Application.unload(:compux)
+
+      on_exit(fn ->
+        :ok = Application.load(:compux)
+        if started?, do: {:ok, _} = Application.ensure_all_started(:compux)
+      end)
+
+      assert_raise ArgumentError, fn -> Binary.prune(cache_dir: tmp) end
+      assert File.dir?(kept)
     end
 
     test "a removal the OS refuses is a typed failure that still names what was removed",
@@ -362,12 +402,15 @@ defmodule Compux.BinaryTest do
                Binary.prune(cache_dir: tmp)
 
       helper = Path.join(parent, "compux")
-      assert {:app_management_denied, ^helper, posix} = reason
+      # App Management is macOS's; elsewhere the same refusal is a plain one.
+      label = if :os.type() == {:unix, :darwin}, do: :app_management_denied, else: :remove_failed
+      assert {^label, ^helper, posix} = reason
       assert posix in [:eperm, :eacces]
       assert File.exists?(helper)
     end
 
-    test "a version folder deeper than any download is refused, not walked", %{tmp: tmp} do
+    # The cap bounds a walk no download needs; what it already removed stays removed.
+    test "a version folder deeper than any download stops at the cap", %{tmp: tmp} do
       version_dir = cached_version(tmp, "0.12.0")
       deep = Path.join([version_dir | List.duplicate("d", 17)])
       File.mkdir_p!(deep)
