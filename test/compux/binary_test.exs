@@ -261,6 +261,103 @@ defmodule Compux.BinaryTest do
     end
   end
 
+  # Every version a home ever downloaded stays registered with macOS, which can
+  # resolve the helper's bundle id to any of them, so an old copy keeps an old
+  # name showing. prune/1 drops the others and touches nothing else. Hermetic:
+  # every case runs in its own temp dir, never the default user cache.
+  describe "prune/1" do
+    setup do
+      tmp = Path.join(System.tmp_dir!(), "compux-prune-#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf(tmp) end)
+      %{tmp: tmp, current: to_string(Application.spec(:compux, :vsn))}
+    end
+
+    test "removes every other version's directory and keeps the current one",
+         %{tmp: tmp, current: current} do
+      old = Enum.map(["0.11.2", "0.12.0"], &cached_version(tmp, &1))
+      cached_version(tmp, current)
+
+      assert {:ok, removed} = Binary.prune(cache_dir: tmp)
+      assert Enum.sort(removed) == old
+      assert File.ls!(tmp) == [current]
+    end
+
+    test "keeps the current version, other entries, files and symlinks",
+         %{tmp: tmp, current: current} do
+      outside =
+        Path.join(System.tmp_dir!(), "compux-outside-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf(outside) end)
+      outside_file = Path.join(outside, "keep")
+      File.mkdir_p!(outside)
+      File.write!(outside_file, "outside")
+
+      gone = cached_version(tmp, "0.12.0")
+      cached_version(tmp, current)
+      File.mkdir_p!(Path.join(tmp, "latest"))
+      File.write!(Path.join(tmp, "0.9.0"), "a file named like a version")
+      :ok = File.ln_s(outside, Path.join(tmp, "0.8.0"))
+      :ok = File.ln_s(Path.join(tmp, "latest"), Path.join(tmp, "0.7.0"))
+
+      assert {:ok, [^gone]} = Binary.prune(cache_dir: tmp)
+
+      assert File.ls!(tmp) |> Enum.sort() ==
+               Enum.sort(["0.7.0", "0.8.0", "0.9.0", "latest", current])
+
+      assert File.read!(outside_file) == "outside"
+    end
+
+    test "raises without :cache_dir: the shared default cache is never pruned" do
+      assert_raise ArgumentError, fn -> Binary.prune([]) end
+    end
+
+    test "a removal the OS refuses is a typed failure that still names what was removed",
+         %{tmp: tmp} do
+      removed = cached_version(tmp, "0.12.0")
+      refused = cached_version(tmp, "0.11.2")
+      # A write-denied parent deep inside the bundle: the helper cannot be unlinked
+      # from it, the same :eacces class an App Management denial returns there. The
+      # failure names that file, not just a version folder left not empty.
+      parent =
+        Path.join([refused, "macos-aarch64", "Fermix Computer Use.app", "Contents", "MacOS"])
+
+      File.chmod!(parent, 0o500)
+      on_exit(fn -> File.chmod(parent, 0o700) end)
+
+      assert {:error, %{removed: [^removed], failed: [{^refused, reason}]}} =
+               Binary.prune(cache_dir: tmp)
+
+      helper = Path.join(parent, "compux")
+      assert {:app_management_denied, ^helper, posix} = reason
+      assert posix in [:eperm, :eacces]
+      assert File.exists?(helper)
+    end
+
+    test "a version folder deeper than any download is refused, not walked", %{tmp: tmp} do
+      version_dir = cached_version(tmp, "0.12.0")
+      deep = Path.join([version_dir | List.duplicate("d", 17)])
+      File.mkdir_p!(deep)
+
+      assert {:error, %{removed: [], failed: [{^version_dir, reason}]}} =
+               Binary.prune(cache_dir: tmp)
+
+      assert {:remove_failed, ^deep, :too_deep} = reason
+    end
+
+    test "an empty or missing cache dir has nothing to remove", %{tmp: tmp} do
+      assert {:ok, []} = Binary.prune(cache_dir: tmp)
+      File.mkdir_p!(tmp)
+      assert {:ok, []} = Binary.prune(cache_dir: tmp)
+    end
+
+    test "a cache dir that cannot be listed is a typed failure", %{tmp: tmp} do
+      File.write!(tmp, "not a directory")
+
+      assert {:error, %{removed: [], failed: [{^tmp, {:list_failed, :enotdir}}]}} =
+               Binary.prune(cache_dir: tmp)
+    end
+  end
+
   # A release artifact matching the host target: a real ad-hoc-signed
   # Fermix Computer Use.app (zipped with ditto) on macOS so the ditto-extract +
   # codesign-verify path is actually exercised, on a bundle name with spaces; a
@@ -276,6 +373,16 @@ defmodule Compux.BinaryTest do
           {~c"compux-indicator-x11", "badge-binary-bytes"}
         ])
     end
+  end
+
+  # A version's cache entry as the downloader leaves it, `<cache>/<version>/<target>/`
+  # holding the bundle; returns the version dir.
+  defp cached_version(cache_dir, version) do
+    dir = Path.join(cache_dir, version)
+    macos = Path.join([dir, "macos-aarch64", "Fermix Computer Use.app", "Contents", "MacOS"])
+    File.mkdir_p!(macos)
+    File.write!(Path.join(macos, "compux"), "helper-bytes")
+    dir
   end
 
   defp fake_tarball(entries) do

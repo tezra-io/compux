@@ -21,6 +21,10 @@ defmodule Compux.Binary do
   download is checksum-verified. `:fetcher`, `:checksums`, and `:cache_dir` are
   injectable for tests; production uses `:httpc` + the baked checksums + the user
   cache dir.
+
+  Each version downloads into its own `<cache>/<version>/<target>/` and stays there.
+  `prune/1` removes the other versions from a cache dir the caller names; nothing
+  here prunes on its own.
   """
 
   @command "compux"
@@ -36,6 +40,10 @@ defmodule Compux.Binary do
   # small; these are generous.
   @connect_timeout_ms 15_000
   @download_timeout_ms 120_000
+
+  # The deepest `prune/1` walks into a version's folder. A download is five deep
+  # (`<target>/<bundle>/Contents/MacOS/compux`); anything past this is refused, not walked.
+  @max_prune_depth 16
 
   @checksum_file Path.expand(Path.join([__DIR__, "..", "..", "checksum-compux.exs"]))
   @external_resource @checksum_file
@@ -121,6 +129,137 @@ defmodule Compux.Binary do
       do: {:ok, candidate},
       else: {:error, {:dev_build_missing, candidate}}
   end
+
+  @typedoc """
+  An entry `prune/1` could not remove, and why. In the first two reasons, `path` is
+  the file or folder inside the entry that refused:
+
+    * `{:app_management_denied, path, posix}` for `:eperm`/`:eacces` (deleting a
+      registered, signed `.app` is guarded by macOS App Management);
+    * `{:remove_failed, path, reason}` for any other refusal, including `:too_deep`
+      for a tree deeper than any download;
+    * `{:stat_failed, reason}` when the entry itself could not be read;
+    * `{:list_failed, reason}` when `cache_dir` could not be listed.
+  """
+  @type prune_failure :: {String.t(), term()}
+
+  @doc """
+  Remove every other version's artifacts from a cache dir, keeping this library's own.
+
+  macOS can resolve the helper's bundle id to any copy still on disk, so a version
+  left behind can keep an old name showing in System Settings. This lists
+  `:cache_dir` once and removes each top-level entry that is a directory (never a
+  symlink, so nothing outside `cache_dir` is reached), whose name parses as a
+  version, and that is not this library's version. Every other entry is left alone.
+  It never downloads.
+
+  `:cache_dir` is required (`ArgumentError` without it): the shared default user
+  cache may hold a version another consumer pins, so it is never pruned implicitly.
+
+  Returns `{:ok, removed_paths}`, `{:ok, []}` for an empty or missing dir, or, when
+  any removal fails, `{:error, %{removed: removed_paths, failed: failures}}` (see
+  `t:prune_failure/0`). It does not raise on an I/O error.
+  """
+  @spec prune(keyword()) ::
+          {:ok, [String.t()]}
+          | {:error, %{removed: [String.t()], failed: [prune_failure()]}}
+  def prune(opts) when is_list(opts) do
+    cache_dir = prune_cache_dir!(opts)
+
+    case File.ls(cache_dir) do
+      {:ok, names} -> prune_versions(cache_dir, names)
+      {:error, :enoent} -> {:ok, []}
+      {:error, reason} -> {:error, %{removed: [], failed: [{cache_dir, {:list_failed, reason}}]}}
+    end
+  end
+
+  defp prune_cache_dir!(opts) do
+    case Keyword.fetch(opts, :cache_dir) do
+      {:ok, dir} when is_binary(dir) and dir != "" ->
+        dir
+
+      _absent ->
+        raise ArgumentError,
+              "Compux.Binary.prune/1 needs an explicit :cache_dir; the shared default " <>
+                "cache may hold a version another consumer pins"
+    end
+  end
+
+  defp prune_versions(cache_dir, names) do
+    current = version()
+
+    outcomes =
+      names
+      |> Enum.filter(&other_version?(&1, current))
+      |> Enum.sort()
+      |> Enum.map(&prune_entry(Path.join(cache_dir, &1)))
+
+    removed = for {:removed, path} <- outcomes, do: path
+    failed = for {:failed, failure} <- outcomes, do: failure
+
+    if failed == [],
+      do: {:ok, removed},
+      else: {:error, %{removed: removed, failed: failed}}
+  end
+
+  defp other_version?(name, current),
+    do: name != current and match?({:ok, _}, Version.parse(name))
+
+  # lstat, never stat: a symlink is skipped, not followed out of the cache dir.
+  defp prune_entry(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :directory}} -> remove_version_dir(path)
+      {:ok, %File.Stat{}} -> :skipped
+      {:error, reason} -> {:failed, {path, {:stat_failed, reason}}}
+    end
+  end
+
+  defp remove_version_dir(path) do
+    case remove_dir(path, 0) do
+      :ok ->
+        {:removed, path}
+
+      {:error, posix, file} when posix in [:eperm, :eacces] ->
+        {:failed, {path, {:app_management_denied, file, posix}}}
+
+      {:error, reason, file} ->
+        {:failed, {path, {:remove_failed, file, reason}}}
+    end
+  end
+
+  # Depth-first, stopping at the first refusal and naming the file that refused.
+  # `File.rm_rf/1` carries on past a refusal and reports only its top folder as not
+  # empty, which would hide an App Management denial inside a bundle. lstat again:
+  # a symlink inside is removed, never followed.
+  defp remove_tree(path, depth) when depth > @max_prune_depth, do: {:error, :too_deep, path}
+
+  defp remove_tree(path, depth) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :directory}} -> remove_dir(path, depth)
+      {:ok, %File.Stat{}} -> path_result(File.rm(path), path)
+      {:error, reason} -> {:error, reason, path}
+    end
+  end
+
+  defp remove_dir(path, depth) do
+    with {:ok, names} <- path_result(File.ls(path), path),
+         :ok <- remove_children(path, names, depth) do
+      path_result(File.rmdir(path), path)
+    end
+  end
+
+  defp remove_children(path, names, depth) do
+    Enum.reduce_while(names, :ok, fn name, :ok ->
+      case remove_tree(Path.join(path, name), depth + 1) do
+        :ok -> {:cont, :ok}
+        {:error, _reason, _file} = refused -> {:halt, refused}
+      end
+    end)
+  end
+
+  defp path_result(:ok, _path), do: :ok
+  defp path_result({:ok, value}, _path), do: {:ok, value}
+  defp path_result({:error, reason}, path), do: {:error, reason, path}
 
   # --- internals ------------------------------------------------------------
 
