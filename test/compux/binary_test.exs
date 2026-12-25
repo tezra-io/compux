@@ -210,6 +210,40 @@ defmodule Compux.BinaryTest do
       end
     end
 
+    # App Management can refuse a file INSIDE the installed bundle, not only the
+    # bundle's own entry. That refusal must name the gate too, not read as the
+    # bundle folder being left not empty.
+    test "a denial inside the installed bundle is app_management_denied too (macOS)",
+         %{tmp: tmp} do
+      case Binary.target() do
+        {:ok, "macos-" <> _ = target} ->
+          {artifact, sha} = fake_app_zip()
+
+          opts = [
+            cache_dir: tmp,
+            checksums: %{target => sha},
+            fetcher: fn _url -> {:ok, artifact} end
+          ]
+
+          assert {:ok, cached} = Binary.path(opts)
+
+          # A cache miss (the helper gone) over a bundle that still holds a file in
+          # a write-denied folder, so the replacement's delete is refused inside it.
+          macos = Path.dirname(cached)
+          bundle = macos |> Path.dirname() |> Path.dirname()
+          File.write!(Path.join(macos, "compux-indicator"), "badge-bytes")
+          File.rm!(cached)
+          File.chmod!(macos, 0o500)
+          on_exit(fn -> File.chmod(macos, 0o700) end)
+
+          assert {:error, {:app_management_denied, ^bundle, posix}} = Binary.path(opts)
+          assert posix in [:eperm, :eacces]
+
+        _linux ->
+          :ok
+      end
+    end
+
     # macOS second integrity gate: even with a matching sha256, an unsigned/tampered
     # bundle must fail codesign verify AND leave nothing behind for a later resolve.
     test "fails loud on an unsigned .app and caches nothing (macOS)", %{tmp: tmp} do

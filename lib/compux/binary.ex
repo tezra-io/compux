@@ -420,13 +420,17 @@ defmodule Compux.Binary do
     end
   end
 
+  # The same delete `prune/1` uses, so a refusal inside the old bundle comes back as
+  # the refusal itself, never as its top folder left not empty.
   defp replace_bundle(app, final) do
-    with {:ok, _removed} <- File.rm_rf(final),
-         :ok <- File.rename(app, final) do
-      :ok
-    else
+    with :ok <- remove_existing(final), do: File.rename(app, final)
+  end
+
+  defp remove_existing(path) do
+    case remove_tree(path, 0) do
+      :ok -> :ok
+      {:error, :enoent, ^path} -> :ok
       {:error, reason, _file} -> {:error, reason}
-      {:error, reason} -> {:error, reason}
     end
   end
 
