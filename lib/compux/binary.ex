@@ -8,10 +8,10 @@ defmodule Compux.Binary do
        `native/compux/target/release/compux` (the `cargo build` loop).
     2. **Cached download** — otherwise a per-target release artifact, downloaded once
        from the GitHub release and verified against the committed sha256 in
-       `checksum-compux.exs`: a zipped, signed `Fermix.app` on macOS (extracted with
-       `ditto` so its code signature survives) or, on Linux, a tarball of the bare
-       helper and its X11 badge (`compux-indicator-x11`), which the helper spawns
-       from its own directory. The resolved path is the helper.
+       `checksum-compux.exs`: a zipped, signed `Fermix Computer Use.app` on macOS
+       (extracted with `ditto` so its code signature survives) or, on Linux, a
+       tarball of the bare helper and its X11 badge (`compux-indicator-x11`), which
+       the helper spawns from its own directory. The resolved path is the helper.
 
   This is the standalone-consumer path. An embedder that manages its own signed
   install (verifying provenance itself) should skip this and pass an explicit
@@ -24,6 +24,9 @@ defmodule Compux.Binary do
   """
 
   @command "compux"
+  # The macOS bundle around the helper. System Settings names the helper's row after
+  # this folder, so it is the helper's own name, never plain "Fermix".
+  @app_bundle "Fermix Computer Use.app"
   # The badge a Linux helper shows over a bound window, from its own directory.
   @indicator "compux-indicator-x11"
   @release_base "https://github.com/tezra-io/compux/releases/download"
@@ -182,7 +185,7 @@ defmodule Compux.Binary do
     File.mkdir_p!(staging)
     zip = Path.join(staging, "download.zip")
     File.write!(zip, archive)
-    app = Path.join(staging, "Fermix.app")
+    app = Path.join(staging, @app_bundle)
 
     try do
       with :ok <- ditto_extract(zip, staging),
@@ -264,7 +267,7 @@ defmodule Compux.Binary do
   # raising a bare File.Error that reads like a disk fault.
   defp publish_app(app, dest_dir) do
     File.mkdir_p!(dest_dir)
-    final = Path.join(dest_dir, "Fermix.app")
+    final = Path.join(dest_dir, @app_bundle)
 
     case replace_bundle(app, final) do
       :ok ->
@@ -299,7 +302,7 @@ defmodule Compux.Binary do
     Path.join([root, version(), target])
   end
 
-  defp exec_relpath("macos-" <> _), do: Path.join(["Fermix.app", "Contents", "MacOS", @command])
+  defp exec_relpath("macos-" <> _), do: Path.join([@app_bundle, "Contents", "MacOS", @command])
   defp exec_relpath(_), do: @command
 
   defp default_cache_dir, do: :filename.basedir(:user_cache, "compux")

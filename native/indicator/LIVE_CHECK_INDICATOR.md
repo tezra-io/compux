@@ -61,10 +61,10 @@ Nothing must be left on screen afterwards, neither the badge nor a menu-bar item
 ```sh
 cd /Users/sujshe/projects/compux
 cargo build --release --manifest-path native/compux/Cargo.toml
-scripts/build_app.sh native/compux/target/release/compux /tmp/Fermix.app 0.0.0-dev
-ls -l /tmp/Fermix.app/Contents/MacOS/
-codesign -dv --verbose=4 /tmp/Fermix.app/Contents/MacOS/compux-indicator 2>&1 | grep -E 'flags|Team'
-codesign --verify --deep --strict --verbose=2 /tmp/Fermix.app
+scripts/build_app.sh native/compux/target/release/compux "/tmp/Fermix Computer Use.app" 0.0.0-dev
+ls -l "/tmp/Fermix Computer Use.app/Contents/MacOS/"
+codesign -dv --verbose=4 "/tmp/Fermix Computer Use.app/Contents/MacOS/compux-indicator" 2>&1 | grep -E 'flags|Team'
+codesign --verify --deep --strict --verbose=2 "/tmp/Fermix Computer Use.app"
 ```
 
 What to look at:

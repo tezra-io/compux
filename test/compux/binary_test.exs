@@ -72,21 +72,25 @@ defmodule Compux.BinaryTest do
                )
 
       # Resolves to a runnable executable at the target-appropriate inner path
-      # (inside Fermix.app on macOS, a bare binary on Linux).
+      # (inside Fermix Computer Use.app on macOS, a bare binary on Linux).
       assert File.regular?(cached)
       assert executable?(cached)
       assert Path.basename(cached) == "compux"
 
-      # On Linux the X11 badge comes out beside it: the helper spawns it from its
-      # own directory when a window is bound.
-      case Binary.target() do
-        {:ok, "linux-" <> _} ->
+      case target do
+        # On Linux the X11 badge comes out beside it: the helper spawns it from its
+        # own directory when a window is bound.
+        "linux-" <> _ ->
           badge = Path.join(Path.dirname(cached), "compux-indicator-x11")
           assert File.read!(badge) == "badge-binary-bytes"
           assert executable?(badge)
 
-        _macos ->
-          :ok
+        # On macOS the bundle keeps its name, spaces and all: System Settings names
+        # the helper's row after the bundle's folder.
+        "macos-" <> _ ->
+          vsn = to_string(Application.spec(:compux, :vsn))
+          bundle = Path.join([tmp, vsn, target, "Fermix Computer Use.app"])
+          assert cached == Path.join([bundle, "Contents", "MacOS", "compux"])
       end
 
       # a second resolve is a pure cache hit (fetcher would crash if called)
@@ -257,9 +261,10 @@ defmodule Compux.BinaryTest do
     end
   end
 
-  # A release artifact matching the host target: a real ad-hoc-signed Fermix.app
-  # (zipped with ditto) on macOS so the ditto-extract + codesign-verify path is
-  # actually exercised; a tarball of the helper and its X11 badge on Linux.
+  # A release artifact matching the host target: a real ad-hoc-signed
+  # Fermix Computer Use.app (zipped with ditto) on macOS so the ditto-extract +
+  # codesign-verify path is actually exercised, on a bundle name with spaces; a
+  # tarball of the helper and its X11 badge on Linux.
   defp fake_artifact do
     case Binary.target() do
       {:ok, "macos-" <> _} ->
@@ -286,7 +291,7 @@ defmodule Compux.BinaryTest do
   defp fake_app_zip(opts \\ []) do
     work = Path.join(System.tmp_dir!(), "compux-fix-#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf(work) end)
-    app = Path.join(work, "Fermix.app")
+    app = Path.join(work, "Fermix Computer Use.app")
     macos = Path.join(app, "Contents/MacOS")
     File.mkdir_p!(macos)
     # A real Mach-O is required for the bundle to codesign; /usr/bin/true is a small one.

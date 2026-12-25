@@ -1657,7 +1657,7 @@ that badge's Stop even when the daemon cannot answer.
 * **`compux-indicator` must sit beside the helper.** It is resolved from the
   running executable's own directory, so a `cargo build` tree needs it copied into
   `native/compux/target/release/` and a bundle needs it in
-  `Fermix.app/Contents/MacOS/`. `hello` says which it found — see step 1.
+  `Fermix Computer Use.app/Contents/MacOS/`. `hello` says which it found — see step 1.
 * **The fixture app** (`scripts/build_fixture_app.sh`, slice 4) is the target for
   every step. **TextEdit** is the canary: it is what you type into to prove the
   badge and a background action take nothing from you.

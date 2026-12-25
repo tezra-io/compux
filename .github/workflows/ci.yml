@@ -36,8 +36,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  # The ownership indicator ships inside Fermix.app beside the helper, so a Swift file
-  # that does not compile is a release that does not build. Both architectures are built
+  # The ownership indicator ships inside Fermix Computer Use.app beside the helper, so a
+  # Swift file that does not compile is a release that does not build. Both architectures are built
   # here for the same reason the Linux leg exists below: neither may be first compiled at
   # tag time. The self-test that RUNS is the headless half — a hosted runner's GUI
   # session is not a thing to gate a release on; the windowed `--self-test` belongs to

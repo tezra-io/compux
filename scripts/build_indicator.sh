@@ -4,7 +4,8 @@
 #
 # Plain `swiftc`, no Xcode project and no package manager: it is five files of AppKit
 # with no dependency, and the crate does not link it — the helper SPAWNS it, from
-# Fermix.app/Contents/MacOS/compux-indicator, which scripts/build_app.sh puts there.
+# "Fermix Computer Use.app/Contents/MacOS/compux-indicator", which
+# scripts/build_app.sh puts there.
 #
 # Usage: build_indicator.sh [arch] [out-path]
 #   arch      arm64 | x86_64   (default: this machine's)
