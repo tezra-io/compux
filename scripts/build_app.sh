@@ -29,13 +29,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 [ -f "$BIN" ] || { echo "build_app.sh: binary not found: $BIN" >&2; exit 1; }
 [ -f "$REPO_ROOT/bundle/Info.plist" ] || { echo "build_app.sh: missing bundle/Info.plist" >&2; exit 1; }
-[ -f "$REPO_ROOT/bundle/Fermix.icns" ] || { echo "build_app.sh: missing bundle/Fermix.icns" >&2; exit 1; }
+[ -f "$REPO_ROOT/bundle/FermixComputerUse.icns" ] || { echo "build_app.sh: missing bundle/FermixComputerUse.icns" >&2; exit 1; }
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/compux"
 chmod 0755 "$APP/Contents/MacOS/compux"
-cp "$REPO_ROOT/bundle/Fermix.icns" "$APP/Contents/Resources/Fermix.icns"
+cp "$REPO_ROOT/bundle/FermixComputerUse.icns" "$APP/Contents/Resources/FermixComputerUse.icns"
 sed "s/__VERSION__/${VERSION}/g" "$REPO_ROOT/bundle/Info.plist" > "$APP/Contents/Info.plist"
 
 # The indicator is built for the architectures the HELPER has, never for the build
