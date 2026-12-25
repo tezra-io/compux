@@ -6,9 +6,9 @@
 // run loop, and the helper's main thread is the input worker — the one proven path for
 // real keyboard and mouse events, some of whose keyboard-layout calls are only safe
 // there. A child gets its own main thread, cannot stall or crash that worker, ships in
-// the SAME bundle and signature (so System Settings ▸ Privacy still shows one "Fermix",
-// and a panel needs no grant of its own), and its buttons reach the same local gate:
-// this stdout, the helper's control thread, the gate. No daemon is in that path, so
+// the SAME bundle and signature (so System Settings ▸ Privacy still shows one "Fermix
+// Computer Use", and a panel needs no grant of its own), and its buttons reach the same
+// local gate: this stdout, the helper's control thread, the gate. No daemon is in that path, so
 // Stop works while the daemon is suspended.
 //
 //   compux-indicator                       read state on stdin, write events on stdout

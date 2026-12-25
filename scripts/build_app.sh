@@ -1,25 +1,28 @@
 #!/usr/bin/env bash
 #
-# Assemble (and sign) the Fermix.app bundle around the compux macOS binary.
+# Assemble (and sign) the Fermix Computer Use.app bundle around the compux macOS binary.
 #
 # The bundle gives the sidecar a stable, path-independent TCC identity
-# (CFBundleIdentifier = io.tezra.fermix.computer-use) plus the "Fermix" name + icon
-# shown in System Settings ▸ Privacy. See bundle/Info.plist.
+# (CFBundleIdentifier = io.tezra.fermix.computer-use) plus the "Fermix Computer Use"
+# name + icon shown in System Settings ▸ Privacy. See bundle/Info.plist. macOS 27.3's
+# System & App Protection Override pane names the row after the bundle's FOLDER, so
+# the release names it "Fermix Computer Use.app" too; the path has spaces, so quote it.
 #
 # It carries TWO executables: the helper (Contents/MacOS/compux) and the ownership
 # indicator it spawns (Contents/MacOS/compux-indicator, built here from
 # native/indicator by scripts/build_indicator.sh). One bundle, one signature, one
 # identity: the badge needs no grant and no second row in Privacy settings.
 #
-# Usage: build_app.sh <compux-binary> <out-Fermix.app> <version> [signing-identity]
+# Usage: build_app.sh <compux-binary> <out-app-bundle> <version> [signing-identity]
+#   e.g. build_app.sh native/compux/target/release/compux "/tmp/Fermix Computer Use.app" 0.0.0-dev
 #   signing-identity omitted / empty  -> ad-hoc sign (local dev; TCC works but the
 #                                        grant does not persist across a rebuild)
 #   signing-identity set              -> Developer-ID sign + hardened runtime (release)
 set -euo pipefail
 
-BIN="${1:?usage: build_app.sh <compux-binary> <out-Fermix.app> <version> [identity]}"
-APP="${2:?usage: build_app.sh <compux-binary> <out-Fermix.app> <version> [identity]}"
-VERSION="${3:?usage: build_app.sh <compux-binary> <out-Fermix.app> <version> [identity]}"
+BIN="${1:?usage: build_app.sh <compux-binary> <out-app-bundle> <version> [identity]}"
+APP="${2:?usage: build_app.sh <compux-binary> <out-app-bundle> <version> [identity]}"
+VERSION="${3:?usage: build_app.sh <compux-binary> <out-app-bundle> <version> [identity]}"
 IDENTITY="${4:-}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

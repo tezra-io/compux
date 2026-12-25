@@ -6,14 +6,16 @@ name: release
 # Release and prints the checksum map to paste into `checksum-compux.exs`.
 #
 # Per-target artifact shape (Compux.Binary.artifact_name/2):
-#   * macOS  — a Developer-ID-signed, notarized, STAPLED `Fermix.app` zipped with
-#     ditto: `compux-<ver>-macos-aarch64.zip`. The bundle gives the sidecar a stable
-#     TCC identity (io.tezra.fermix.computer-use) so Screen-Recording / Accessibility
-#     grants persist across upgrades. It carries TWO executables — the helper and the
-#     ownership indicator it spawns (`Contents/MacOS/compux-indicator`, compiled by
-#     scripts/build_app.sh from native/indicator for the HELPER's architectures) —
-#     under ONE signature, so Privacy settings still shows one "Fermix" and the badge
-#     needs no grant of its own. Signing is MANDATORY: the build fails loud if the
+#   * macOS  — a Developer-ID-signed, notarized, STAPLED `Fermix Computer Use.app`
+#     zipped with ditto: `compux-<ver>-macos-aarch64.zip`. The bundle gives the
+#     sidecar a stable TCC identity (io.tezra.fermix.computer-use) so Screen-Recording
+#     / Accessibility grants persist across upgrades. It carries TWO executables — the
+#     helper and the ownership indicator it spawns (`Contents/MacOS/compux-indicator`,
+#     compiled by scripts/build_app.sh from native/indicator for the HELPER's
+#     architectures) — under ONE signature, so Privacy settings still shows one
+#     "Fermix Computer Use" (macOS 27.3's System & App Protection Override pane names
+#     it after the bundle's folder, not CFBundleDisplayName) and the badge needs no
+#     grant of its own. Signing is MANDATORY: the build fails loud if the
 #     Apple secrets are absent (never ships an ad-hoc bundle, whose per-build identity
 #     would re-prompt every upgrade).
 #   * Linux  — a tarball of bare binaries: `compux-<ver>-linux-x86_64.tar.gz` holding
@@ -154,6 +156,9 @@ jobs:
     env:
       TARGET: macos-aarch64
       REF_NAME: ${{ github.ref_name }}
+      # The bundle's folder name, which Compux.Binary extracts and resolves; it has
+      # spaces, so every use below is quoted.
+      APP: "Fermix Computer Use.app"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -201,22 +206,22 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
           rm -f cert.p12
 
-      - name: Build + sign Fermix.app
+      - name: Build + sign Fermix Computer Use.app
         env:
           DEVELOPER_ID: ${{ secrets.MACOS_DEVELOPER_ID }}
         run: |
           set -euo pipefail
-          # Wrap the helper in the Fermix.app bundle and sign it (hardened runtime).
+          # Wrap the helper in the app bundle and sign it (hardened runtime).
           # This also compiles the ownership indicator from native/indicator and signs
           # it inside the bundle, for the architectures the helper itself was built for.
-          scripts/build_app.sh unsigned/compux Fermix.app "${REF_NAME#v}" "$DEVELOPER_ID"
+          scripts/build_app.sh unsigned/compux "$APP" "${REF_NAME#v}" "$DEVELOPER_ID"
 
           # Both executables, or the badge is missing from a release nobody notices
           # until the first target is selected. `lipo` exits non-zero on a missing file.
-          lipo -archs Fermix.app/Contents/MacOS/compux
-          lipo -archs Fermix.app/Contents/MacOS/compux-indicator
+          lipo -archs "$APP/Contents/MacOS/compux"
+          lipo -archs "$APP/Contents/MacOS/compux-indicator"
 
-      - name: Notarize + staple Fermix.app
+      - name: Notarize + staple Fermix Computer Use.app
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -227,7 +232,7 @@ jobs:
           # Gatekeeper works offline). Submit WITHOUT --wait, then poll: `--wait` holds
           # one HTTP loop open for the whole scan (an hour+ on a first submission) and
           # dies on any transient runner blip. Bounded: 48 polls x 150s = 2h ceiling.
-          ditto -c -k --keepParent Fermix.app notarize.zip
+          ditto -c -k --keepParent "$APP" notarize.zip
           sub_id=$(xcrun notarytool submit notarize.zip \
             --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" \
             --output-format json | jq -r '.id')
@@ -251,19 +256,20 @@ jobs:
               --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" || true
             exit 1
           fi
-          xcrun stapler staple Fermix.app
-          codesign --verify --deep --strict --verbose=2 Fermix.app
+          xcrun stapler staple "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
       # Nothing after this signs, so the identity leaves the runner before the
       # steps that follow run.
       - name: Remove the signing keychain
         run: security delete-keychain build.keychain
 
-      - name: Package Fermix.app
+      - name: Package Fermix Computer Use.app
         run: |
           set -euo pipefail
-          # ditto-zip the stapled bundle (preserves _CodeSignature/xattrs).
-          ditto -c -k --keepParent Fermix.app "compux-${REF_NAME#v}-${TARGET}.zip"
+          # ditto-zip the stapled bundle (preserves _CodeSignature/xattrs); the zip's
+          # top folder is the bundle's name.
+          ditto -c -k --keepParent "$APP" "compux-${REF_NAME#v}-${TARGET}.zip"
 
       - name: Upload the artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

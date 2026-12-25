@@ -8,10 +8,10 @@ defmodule Compux.Binary do
        `native/compux/target/release/compux` (the `cargo build` loop).
     2. **Cached download** — otherwise a per-target release artifact, downloaded once
        from the GitHub release and verified against the committed sha256 in
-       `checksum-compux.exs`: a zipped, signed `Fermix.app` on macOS (extracted with
-       `ditto` so its code signature survives) or, on Linux, a tarball of the bare
-       helper and its X11 badge (`compux-indicator-x11`), which the helper spawns
-       from its own directory. The resolved path is the helper.
+       `checksum-compux.exs`: a zipped, signed `Fermix Computer Use.app` on macOS
+       (extracted with `ditto` so its code signature survives) or, on Linux, a
+       tarball of the bare helper and its X11 badge (`compux-indicator-x11`), which
+       the helper spawns from its own directory. The resolved path is the helper.
 
   This is the standalone-consumer path. An embedder that manages its own signed
   install (verifying provenance itself) should skip this and pass an explicit
@@ -21,9 +21,16 @@ defmodule Compux.Binary do
   download is checksum-verified. `:fetcher`, `:checksums`, and `:cache_dir` are
   injectable for tests; production uses `:httpc` + the baked checksums + the user
   cache dir.
+
+  Each version downloads into its own `<cache>/<version>/<target>/` and stays there.
+  `prune/1` removes the other versions from a cache dir the caller names; nothing
+  here prunes on its own.
   """
 
   @command "compux"
+  # The macOS bundle around the helper. System Settings names the helper's row after
+  # this folder, so it is the helper's own name, never plain "Fermix".
+  @app_bundle "Fermix Computer Use.app"
   # The badge a Linux helper shows over a bound window, from its own directory.
   @indicator "compux-indicator-x11"
   @release_base "https://github.com/tezra-io/compux/releases/download"
@@ -33,6 +40,11 @@ defmodule Compux.Binary do
   # small; these are generous.
   @connect_timeout_ms 15_000
   @download_timeout_ms 120_000
+
+  # The deepest the bundle delete (`prune/1`, and replacing a bundle) walks. A download
+  # is five deep (`<target>/<bundle>/Contents/MacOS/compux`); past this the delete
+  # stops with `:too_deep`, and what it had already removed stays removed.
+  @max_remove_depth 16
 
   @checksum_file Path.expand(Path.join([__DIR__, "..", "..", "checksum-compux.exs"]))
   @external_resource @checksum_file
@@ -119,6 +131,161 @@ defmodule Compux.Binary do
       else: {:error, {:dev_build_missing, candidate}}
   end
 
+  @typedoc """
+  An entry `prune/1` could not remove, and why. In the first two reasons, `path` is
+  the file or folder inside the entry that refused:
+
+    * `{:app_management_denied, path, posix}` for `:eperm`/`:eacces` on macOS
+      (deleting a registered, signed `.app` is guarded by App Management);
+    * `{:remove_failed, path, reason}` for any other refusal, and for every refusal
+      on another system, including `:too_deep` for a tree deeper than any download;
+    * `{:stat_failed, reason}` when the entry itself could not be read;
+    * `{:list_failed, reason}` when `cache_dir` could not be listed.
+  """
+  @type prune_failure :: {String.t(), term()}
+
+  @doc """
+  Remove every other version's artifacts from a cache dir, keeping this library's own.
+
+  macOS can resolve the helper's bundle id to any copy still on disk, so a version
+  left behind can keep an old name showing in System Settings. This lists
+  `:cache_dir` once and removes each top-level entry that is a directory (never a
+  symlink, so nothing outside `cache_dir` is reached), whose name parses as a
+  version, and that is not this library's version. Every other entry is left alone.
+  It never downloads.
+
+  `:cache_dir` is required (`ArgumentError` without it): the shared default user
+  cache may hold a version another consumer pins, so it is never pruned implicitly.
+  The `:compux` application must be loaded (`ArgumentError` otherwise): its version
+  is the one kept.
+
+  Returns `{:ok, removed_paths}`, `{:ok, []}` for an empty or missing dir, or, when
+  any removal fails, `{:error, %{removed: removed_paths, failed: failures}}` (see
+  `t:prune_failure/0`). Anything already gone, removed meanwhile by another process,
+  is not a failure. It does not raise on an I/O error.
+  """
+  @spec prune(keyword()) ::
+          {:ok, [String.t()]}
+          | {:error, %{removed: [String.t()], failed: [prune_failure()]}}
+  def prune(opts) when is_list(opts) do
+    cache_dir = prune_cache_dir!(opts)
+    current = loaded_version!()
+
+    case File.ls(cache_dir) do
+      {:ok, names} -> prune_versions(cache_dir, names, current)
+      {:error, :enoent} -> {:ok, []}
+      {:error, reason} -> {:error, %{removed: [], failed: [{cache_dir, {:list_failed, reason}}]}}
+    end
+  end
+
+  defp prune_cache_dir!(opts) do
+    case Keyword.fetch(opts, :cache_dir) do
+      {:ok, dir} when is_binary(dir) and dir != "" ->
+        dir
+
+      _absent ->
+        raise ArgumentError,
+              "Compux.Binary.prune/1 needs an explicit :cache_dir; the shared default " <>
+                "cache may hold a version another consumer pins"
+    end
+  end
+
+  # Unloaded, the version reads "" and every version folder, the current one
+  # included, would look like another's.
+  defp loaded_version! do
+    case version() do
+      "" ->
+        raise ArgumentError,
+              "Compux.Binary.prune/1 needs the :compux application loaded: its own " <>
+                "version is the one kept"
+
+      current ->
+        current
+    end
+  end
+
+  defp prune_versions(cache_dir, names, current) do
+    outcomes =
+      names
+      |> Enum.filter(&other_version?(&1, current))
+      |> Enum.sort()
+      |> Enum.map(&prune_entry(Path.join(cache_dir, &1)))
+
+    removed = for {:removed, path} <- outcomes, do: path
+    failed = for {:failed, failure} <- outcomes, do: failure
+
+    if failed == [],
+      do: {:ok, removed},
+      else: {:error, %{removed: removed, failed: failed}}
+  end
+
+  defp other_version?(name, current),
+    do: name != current and match?({:ok, _}, Version.parse(name))
+
+  # lstat, never stat: a symlink is skipped, not followed out of the cache dir.
+  defp prune_entry(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :directory}} -> remove_version_dir(path)
+      {:ok, %File.Stat{}} -> :skipped
+      {:error, :enoent} -> :skipped
+      {:error, reason} -> {:failed, {path, {:stat_failed, reason}}}
+    end
+  end
+
+  defp remove_version_dir(path) do
+    case remove_dir(path, 0) do
+      :ok -> {:removed, path}
+      {:error, reason, file} -> {:failed, {path, removal_failure(file, reason)}}
+    end
+  end
+
+  # App Management is macOS's gate; anywhere else the same refusal is a plain one.
+  defp removal_failure(file, posix) when posix in [:eperm, :eacces] do
+    if :os.type() == {:unix, :darwin},
+      do: {:app_management_denied, file, posix},
+      else: {:remove_failed, file, posix}
+  end
+
+  defp removal_failure(file, reason), do: {:remove_failed, file, reason}
+
+  # Depth-first, stopping at the first refusal and naming the file that refused.
+  # `File.rm_rf/1` carries on past a refusal and reports only its top folder as not
+  # empty, which would hide an App Management denial inside a bundle. lstat again:
+  # a symlink inside is removed, never followed.
+  defp remove_tree(path, depth) when depth > @max_remove_depth, do: {:error, :too_deep, path}
+
+  defp remove_tree(path, depth) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :directory}} -> remove_dir(path, depth)
+      {:ok, %File.Stat{}} -> removed(File.rm(path), path)
+      {:error, reason} -> removed({:error, reason}, path)
+    end
+  end
+
+  defp remove_dir(path, depth) do
+    case File.ls(path) do
+      {:ok, names} ->
+        with :ok <- remove_children(path, names, depth), do: removed(File.rmdir(path), path)
+
+      {:error, reason} ->
+        removed({:error, reason}, path)
+    end
+  end
+
+  defp remove_children(path, names, depth) do
+    Enum.reduce_while(names, :ok, fn name, :ok ->
+      case remove_tree(Path.join(path, name), depth + 1) do
+        :ok -> {:cont, :ok}
+        {:error, _reason, _file} = refused -> {:halt, refused}
+      end
+    end)
+  end
+
+  # Already gone (another process removed it meanwhile) is removed.
+  defp removed(:ok, _path), do: :ok
+  defp removed({:error, :enoent}, _path), do: :ok
+  defp removed({:error, reason}, path), do: {:error, reason, path}
+
   # --- internals ------------------------------------------------------------
 
   defp dev_build? do
@@ -182,7 +349,7 @@ defmodule Compux.Binary do
     File.mkdir_p!(staging)
     zip = Path.join(staging, "download.zip")
     File.write!(zip, archive)
-    app = Path.join(staging, "Fermix.app")
+    app = Path.join(staging, @app_bundle)
 
     try do
       with :ok <- ditto_extract(zip, staging),
@@ -264,7 +431,7 @@ defmodule Compux.Binary do
   # raising a bare File.Error that reads like a disk fault.
   defp publish_app(app, dest_dir) do
     File.mkdir_p!(dest_dir)
-    final = Path.join(dest_dir, "Fermix.app")
+    final = Path.join(dest_dir, @app_bundle)
 
     case replace_bundle(app, final) do
       :ok ->
@@ -278,13 +445,16 @@ defmodule Compux.Binary do
     end
   end
 
+  # The same delete `prune/1` uses, so a refusal inside the old bundle comes back as
+  # the refusal itself, never as its top folder left not empty.
   defp replace_bundle(app, final) do
-    with {:ok, _removed} <- File.rm_rf(final),
-         :ok <- File.rename(app, final) do
-      :ok
-    else
+    with :ok <- remove_existing(final), do: File.rename(app, final)
+  end
+
+  defp remove_existing(path) do
+    case remove_tree(path, 0) do
+      :ok -> :ok
       {:error, reason, _file} -> {:error, reason}
-      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -299,7 +469,7 @@ defmodule Compux.Binary do
     Path.join([root, version(), target])
   end
 
-  defp exec_relpath("macos-" <> _), do: Path.join(["Fermix.app", "Contents", "MacOS", @command])
+  defp exec_relpath("macos-" <> _), do: Path.join([@app_bundle, "Contents", "MacOS", @command])
   defp exec_relpath(_), do: @command
 
   defp default_cache_dir, do: :filename.basedir(:user_cache, "compux")
