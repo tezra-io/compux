@@ -1639,7 +1639,7 @@ pub fn held(plan: &Plan) -> Judged {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ax::{Focus, Recorder, Routes, Scripted, States, Unread, PRESS};
+    use crate::ax::{Focus, Recorder, Routes, Scripted, States, Unread, PRESS, STATIC_TEXT};
     use crate::gate::SystemClock;
     use crate::window_server::{Bounds, Recorder as WindowRecorder, WindowFacts};
     use crate::wire::ControlAction;
@@ -1847,6 +1847,108 @@ mod tests {
         let (_recorder, ax) = platform(desktop());
         let found = whole(&ax, &app_scene(), Scope::App).expect("the app");
         assert_eq!(labels(&found), vec!["Save", "Clear", "Name", "Copy"]);
+    }
+
+    // Finder's Info window: a section's disclosure triangle names nothing itself
+    // and links the static text beside it as its title, so it is listed by that
+    // text. A control with a name of its own keeps it, a triangle linked to a field
+    // stays nameless, and the static text is not listed.
+    #[test]
+    fn a_nameless_control_is_listed_by_the_label_it_names_as_its_title() {
+        let info = |linked: bool| {
+            let triangle = |y: f64, title: usize| Scripted {
+                frame: Some(frame(0.0, y)),
+                title_element: linked.then_some(title),
+                ..Scripted::of("AXDisclosureTriangle")
+            };
+            let section = Scripted {
+                value: Some("General:".to_string()),
+                frame: Some(frame(20.0, 0.0)),
+                ..Scripted::of(STATIC_TEXT)
+            };
+            let locked = Scripted {
+                title_element: linked.then_some(2),
+                ..Scripted::button("Locked", frame(0.0, 40.0))
+            };
+            vec![
+                holding("AXWindow", "notes.txt Info", &[1, 2, 3, 4, 5]),
+                triangle(0.0, 2),
+                section,
+                locked,
+                triangle(80.0, 5),
+                Scripted::field("Name", "notes.txt", frame(0.0, 120.0)),
+            ]
+        };
+        let read = |script: Vec<Scripted>| {
+            let (recorder, ax) = platform(script);
+            let found = whole(&ax, &app_scene(), Scope::App).expect("the app");
+            (
+                labels(&found).join("|"),
+                ax.messages(),
+                recorder.values_read(),
+            )
+        };
+
+        let (named, linked_cost, linked_values) = read(info(true));
+        let (nameless, plain_cost, plain_values) = read(info(false));
+        assert_eq!(named, "General:|Locked|-|Name");
+        assert_eq!(nameless, "-|Locked|-|Name");
+        // The triangle naming a static text asks its kind and its value, the one
+        // naming a field its kind alone, and "Locked", named already, nothing.
+        assert_eq!(linked_cost - plain_cost, 2 + 1);
+        assert_eq!(linked_values.len() - plain_values.len(), 1);
+    }
+
+    // A title that does not answer in time leaves its control unread, never listed
+    // nameless: the walk says it ran out of time, so nothing reads it as gone.
+    #[test]
+    fn a_late_linked_title_makes_the_walk_late_not_the_control_nameless() {
+        let script = vec![
+            holding("AXWindow", "notes.txt Info", &[1]),
+            Scripted {
+                frame: Some(frame(0.0, 0.0)),
+                title_element: Some(2),
+                ..Scripted::of("AXDisclosureTriangle")
+            },
+            Scripted {
+                value: Some("General:".to_string()),
+                ..Scripted::of(STATIC_TEXT)
+            },
+        ];
+        // The window is the scope, so the title element itself, outside it, is
+        // read only as the triangle's title.
+        let (recorder, ax) = platform(script.clone());
+        recorder.focuses(Some(0), None);
+        recorder.fails_facts_for(2, Unread::NoAnswer);
+        let late = whole(&ax, &app_scene(), Scope::Window).expect("the window");
+        assert_eq!(late.truncated, Some("time"));
+        assert!(labels(&late).is_empty(), "{:?}", labels(&late));
+
+        let (recorder, ax) = platform(script);
+        recorder.focuses(Some(0), None);
+        recorder.fails_facts_for(2, Unread::Gone);
+        let gone = whole(&ax, &app_scene(), Scope::Window).expect("the window");
+        assert_eq!(gone.truncated, None);
+        assert_eq!(labels(&gone), vec!["-"]);
+    }
+
+    // A password field a control names as its title lends it nothing, and its
+    // value is never read for it.
+    #[test]
+    fn a_secure_field_named_as_a_title_lends_nothing_and_is_never_read() {
+        let (recorder, ax) = platform(vec![
+            holding("AXWindow", "Sign in", &[1]),
+            Scripted {
+                frame: Some(frame(0.0, 0.0)),
+                title_element: Some(2),
+                ..Scripted::of("AXDisclosureTriangle")
+            },
+            Scripted::secure_field("Password", "hunter2", frame(0.0, 40.0)),
+        ]);
+        recorder.focuses(Some(0), None);
+        let found = whole(&ax, &app_scene(), Scope::Window).expect("the window");
+        assert_eq!(labels(&found), vec!["-"]);
+        assert!(!recorder.values_read().contains(&2));
     }
 
     // The bound window is a target's own scope: listing the application around it

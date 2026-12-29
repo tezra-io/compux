@@ -2144,7 +2144,7 @@ later; the after build reads it back every 50 ms for up to 400 ms, and
 
 ## 7. What this check still cannot prove
 
-* **That every application answers a batched read.** The reader asks for seven
+* **That every application answers a batched read.** The reader asks for eight
   attributes in one `AXUIElementCopyMultipleAttributeValues`. A node whose
   application fails that call outright is not listed (its children still are).
   Step 3's comparison is what would show it.
