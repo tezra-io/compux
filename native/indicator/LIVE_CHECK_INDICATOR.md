@@ -167,8 +167,11 @@ and it changes then.
 
 ## 6. The menu-bar item, and the same three commands
 
-While any of the above is running, look at the right-hand end of the menu bar: a small
-glyph (● working, ‖ paused, ○ unavailable). Click it. The menu reads
+While any of the above is running, look at the right-hand end of the menu bar: the
+helper's icon in one ink, the Fermix pet behind its laptop, the same size as the Fermix
+mark beside it. Working shows the mark; paused cuts two bars into the laptop's lid;
+unavailable draws it in a lighter ink. It follows the menu bar's light or dark look like
+every other item, and no text sits beside it. Click it. The menu reads
 `Fermix — Working`, then the target's label, then **Pause** and **Stop**. Choose one: it
 writes the same event line the button does. This is the surface that survives §4 step 3 —
 when the badge is hidden, this is how you still see that Fermix holds a window, and still

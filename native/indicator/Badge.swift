@@ -325,7 +325,7 @@ final class Indicator {
         menu.addItem(pauseItem)
         menu.addItem(stopItem)
         statusItem.menu = menu
-        statusItem.button?.font = .systemFont(ofSize: 12)
+        statusItem.button?.imagePosition = .imageOnly
     }
 
     // --- rendering -----------------------------------------------------------
@@ -340,7 +340,7 @@ final class Indicator {
         targetItem.title = label
         pauseItem.title = state.activity == .paused ? "Resume" : "Pause"
         stopItem.title = "Stop"
-        statusItem.button?.title = BadgeContent.glyph(for: state.activity)
+        statusItem.button?.image = MenuBarGlyph.image(for: state.activity)
         statusItem.button?.setAccessibilityLabel("Fermix computer use, \(word.lowercased())")
 
         place()
