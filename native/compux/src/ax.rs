@@ -222,9 +222,10 @@ pub enum Identity {
 pub struct Facts {
     pub role: Option<String>,
     pub subrole: Option<String>,
-    /// Title, else description, flattened and bounded at the source ([`label`]).
-    /// NOT the value: a field's contents are its own fact, and using them as a name
-    /// made a text box look like its text.
+    /// Title, else description, flattened and bounded at the source ([`label`]);
+    /// on macOS a node with neither goes by the static text it names as its title
+    /// (`label_else_linked`). NOT the value: a field's contents are its own
+    /// fact, and using them as a name made a text box look like its text.
     pub label: Option<String>,
     /// An element that publishes no enabled state is enabled: it did not say
     /// otherwise, and greying out every link and cell would hide real controls.
@@ -727,6 +728,57 @@ pub fn label(title: Option<String>, description: Option<String>) -> Option<Strin
         .filter(|text| !text.is_empty())
 }
 
+/// The role of a macOS text label, the one kind of element whose text may name
+/// another control.
+#[cfg(any(target_os = "macos", test))]
+pub const STATIC_TEXT: &str = "AXStaticText";
+
+/// What a macOS node calls itself: its own [`label`], else the text of the label
+/// it names as its title (`AXTitleUIElement`), as Finder's Info window names each
+/// section's disclosure triangle. `linked` is asked only of a node with no label
+/// of its own, so a node that names itself keeps its name and costs no message
+/// more. A linked title that did not answer in time is why the node did not: a
+/// walk then notes it as late rather than list it nameless.
+#[cfg(any(target_os = "macos", test))]
+pub fn label_else_linked(
+    own: Option<String>,
+    linked: impl FnOnce() -> Result<Option<String>, Unread>,
+) -> Result<Option<String>, Unread> {
+    match own {
+        Some(own) => Ok(Some(own)),
+        None => Ok(label(linked()?, None)),
+    }
+}
+
+/// The text an element named as another's title gives it: a static text's value,
+/// and nothing for any other kind of element or for anything [`secure`] reads as a
+/// password field, so a field's contents never become another node's name.
+/// `value` is asked only of a static text.
+#[cfg(any(target_os = "macos", test))]
+pub fn linked_title_text(
+    role: Option<&str>,
+    subrole: Option<&str>,
+    value: impl FnOnce() -> Result<Option<String>, Unread>,
+) -> Result<Option<String>, Unread> {
+    if role == Some(STATIC_TEXT) && !secure(role, subrole) {
+        value()
+    } else {
+        Ok(None)
+    }
+}
+
+/// One read of a title element: its answer, nothing where the element is gone or
+/// would not say (it names no title then), and [`Unread::NoAnswer`] where it did
+/// not answer in time, which is the naming node's failure too.
+#[cfg(any(target_os = "macos", test))]
+pub fn linked_answer<T>(read: Result<T, Unread>) -> Result<Option<T>, Unread> {
+    match read {
+        Ok(answer) => Ok(Some(answer)),
+        Err(Unread::NoAnswer) => Err(Unread::NoAnswer),
+        Err(Unread::Gone | Unread::Refused) => Ok(None),
+    }
+}
+
 /// What macOS publishes for a password field. It is a **SUBROLE**:
 /// `AXRoleConstants.h` defines `kAXSecureTextFieldSubrole` only, and such a field
 /// answers `kAXTextFieldRole` ("AXTextField") when asked for its role. Comparing
@@ -968,6 +1020,7 @@ mod mac {
         fn AXValueGetValue(value: CFTypeRef, the_type: u32, out: *mut c_void) -> bool;
         fn AXValueGetType(value: CFTypeRef) -> u32;
         fn AXValueGetTypeID() -> usize;
+        fn AXUIElementGetTypeID() -> usize;
     }
 
     /// `_AXUIElementGetWindow`: the window server's id for an accessibility window.
@@ -1024,6 +1077,7 @@ mod mac {
     const WINDOW: &str = "AXWindow";
     const FOCUSED_WINDOW: &str = "AXFocusedWindow";
     const FOCUSED_ELEMENT: &str = "AXFocusedUIElement";
+    const TITLE_ELEMENT: &str = "AXTitleUIElement";
 
     /// What one batched read of an element's states asks for, in slot order;
     /// [`STATES_ON`] adds the value as a check state, asked only of an element
@@ -1031,10 +1085,24 @@ mod mac {
     const STATES: [&str; 4] = [FOCUSED, SELECTED, EXPANDED, DISCLOSING];
     const STATES_ON: [&str; 5] = [FOCUSED, SELECTED, EXPANDED, DISCLOSING, VALUE];
 
+    /// What one batched read of a title element asks for, in slot order: what
+    /// [`super::linked_title_text`] decides by.
+    const KIND: [&str; 2] = [ROLE, SUBROLE];
+
     /// What one batched read asks every node for (M1), in slot order. `AXValue` is
     /// NOT among them: a secure field's value is never read, and which fields are
-    /// secure is only known once this read has answered.
-    const SHAPE: [&str; 7] = [ROLE, SUBROLE, TITLE, DESCRIPTION, ENABLED, POSITION, SIZE];
+    /// secure is only known once this read has answered. The title element rides
+    /// along so a nameless node that names none costs no message of its own.
+    const SHAPE: [&str; 8] = [
+        ROLE,
+        SUBROLE,
+        TITLE,
+        DESCRIPTION,
+        ENABLED,
+        POSITION,
+        SIZE,
+        TITLE_ELEMENT,
+    ];
     const AT_ROLE: usize = 0;
     const AT_SUBROLE: usize = 1;
     const AT_TITLE: usize = 2;
@@ -1042,6 +1110,7 @@ mod mac {
     const AT_ENABLED: usize = 4;
     const AT_POSITION: usize = 5;
     const AT_SIZE: usize = 6;
+    const AT_TITLE_ELEMENT: usize = 7;
 
     /// How many of an application's windows are worth retaining to match one
     /// against. A desktop application with more than this many open windows is not
@@ -1092,11 +1161,12 @@ mod mac {
         /// Every message this reader has sent to an application (M7).
         messages: AtomicU64,
         /// [`SHAPE`] as the attribute array one batched read sends, built once
-        /// rather than seven strings and an array per node.
+        /// rather than eight strings and an array per node.
         shape: CFArray<CFString>,
-        /// [`STATES`] and [`STATES_ON`], built once for the same reason.
+        /// [`STATES`], [`STATES_ON`] and [`KIND`], built once for the same reason.
         states: CFArray<CFString>,
         states_on: CFArray<CFString>,
+        kind: CFArray<CFString>,
         /// [`get_window`], found once when the reader is made; `None` on a macOS
         /// that no longer has it.
         get_window: Option<GetWindow>,
@@ -1125,6 +1195,7 @@ mod mac {
                 shape: names(&SHAPE),
                 states: names(&STATES),
                 states_on: names(&STATES_ON),
+                kind: names(&KIND),
                 get_window,
             }
         }
@@ -1168,7 +1239,9 @@ mod mac {
             })
         }
 
-        /// Everything one node answers but its action names, in one batched read.
+        /// Everything one node answers but its action names: one batched read, and
+        /// for a nameless node that names a title, that title's own
+        /// ([`Real::linked_title`]).
         unsafe fn read_shape(&self, element: &CFType) -> Result<Facts, Unread> {
             prepare(element, READ_TIMEOUT_MS);
             self.sent();
@@ -1176,10 +1249,13 @@ mod mac {
 
             let role = text(&slots[AT_ROLE]);
             let subrole = text(&slots[AT_SUBROLE]);
+            let own = super::label(text(&slots[AT_TITLE]), text(&slots[AT_DESCRIPTION]));
+            let label =
+                super::label_else_linked(own, || self.linked_title(&slots[AT_TITLE_ELEMENT]))?;
 
             Ok(Facts {
                 secure: super::secure(role.as_deref(), subrole.as_deref()),
-                label: super::label(text(&slots[AT_TITLE]), text(&slots[AT_DESCRIPTION])),
+                label,
                 enabled: flag(&slots[AT_ENABLED]).unwrap_or(true),
                 frame: frame(&slots[AT_POSITION], &slots[AT_SIZE]),
                 role,
@@ -1190,6 +1266,32 @@ mod mac {
                 // macOS places every node it can see, and lists none it cannot.
                 placeless: false,
                 hidden: false,
+            })
+        }
+
+        /// The text of the element a node names as its title, in messages of its
+        /// own: one batched read of its role and subrole, then a static text's
+        /// value ([`super::linked_title_text`]), each read as
+        /// [`super::linked_answer`] reads it. A slot holding anything but an
+        /// element names nothing.
+        unsafe fn linked_title(&self, slot: &Option<CFType>) -> Result<Option<String>, Unread> {
+            let Some(linked) = slot
+                .as_ref()
+                .filter(|value| CFGetTypeID(value.as_CFTypeRef()) == AXUIElementGetTypeID())
+            else {
+                return Ok(None);
+            };
+            prepare(linked, READ_TIMEOUT_MS);
+            self.sent();
+            let Some(kind) = super::linked_answer(copy_batch(linked, &self.kind, KIND.len()))?
+            else {
+                return Ok(None);
+            };
+            let (role, subrole) = (text(&kind[0]), text(&kind[1]));
+            super::linked_title_text(role.as_deref(), subrole.as_deref(), || {
+                self.sent();
+                let value = super::linked_answer(copy_attr(linked, VALUE))?;
+                Ok(value.and_then(|value| text(&Some(value))))
             })
         }
 
@@ -2207,6 +2309,7 @@ mod mac {
             assert_eq!(SHAPE[AT_ENABLED], ENABLED);
             assert_eq!(SHAPE[AT_POSITION], POSITION);
             assert_eq!(SHAPE[AT_SIZE], SIZE);
+            assert_eq!(SHAPE[AT_TITLE_ELEMENT], TITLE_ELEMENT);
         }
 
         // The private function a semantic binding is made through is found on the
@@ -2439,6 +2542,9 @@ pub struct Scripted {
     /// The node it names as its window (macOS `AXWindow`), as an index into the
     /// same script; `None` names none.
     pub window: Option<usize>,
+    /// The node it names as its title (macOS `AXTitleUIElement`), as an index into
+    /// the same script; `None` names none.
+    pub title_element: Option<usize>,
 }
 
 #[cfg(test)]
@@ -2485,6 +2591,7 @@ impl Scripted {
             selects_children: false,
             in_focused_window: Some(true),
             window: None,
+            title_element: None,
         }
     }
 
@@ -2985,8 +3092,50 @@ impl Recorder {
         }
         match state.facts_fail.get(&index) {
             Some(why) => Err(*why),
-            None => Ok(state.elements[index].facts()),
+            None => Recorder::named(state, index),
         }
+    }
+
+    /// A node's facts as the macOS reader names it: its own label, else the text
+    /// of the node it names as its title.
+    fn named(state: &mut Recorded, index: usize) -> Result<Facts, Unread> {
+        let facts = state.elements[index].facts();
+        let title_element = state.elements[index].title_element;
+        let label = label_else_linked(facts.label.clone(), || {
+            Recorder::linked_title(state, title_element)
+        })?;
+        Ok(Facts { label, ..facts })
+    }
+
+    /// The text of the node a node names as its title, read as the macOS reader
+    /// reads it: its role and subrole in one message, then a static text's value
+    /// in another, each answering as that node is scripted to.
+    fn linked_title(state: &mut Recorded, linked: Option<usize>) -> Result<Option<String>, Unread> {
+        let Some(linked) = linked.filter(|&index| index < state.elements.len()) else {
+            return Ok(None);
+        };
+        if linked_answer(Recorder::ask(state, linked))?.is_none() {
+            return Ok(None);
+        }
+        let role = state.elements[linked].role.clone();
+        let subrole = state.elements[linked].subrole.clone();
+        linked_title_text(Some(&role), subrole.as_deref(), || {
+            if linked_answer(Recorder::ask(state, linked))?.is_none() {
+                return Ok(None);
+            }
+            state.values_read.push(linked);
+            Ok(state.elements[linked].value.clone())
+        })
+    }
+
+    /// One message to a node outside the walk's own reads: counted, charged to
+    /// the clock, and failing as the node's facts are scripted to fail.
+    fn ask(state: &mut Recorded, index: usize) -> Result<(), Unread> {
+        state.messages += 1;
+        if let Some(clock) = state.clock.clone() {
+            clock.sleep(state.elements[index].cost_ms);
+        }
+        state.facts_fail.get(&index).map_or(Ok(()), |why| Err(*why))
     }
 
     /// One question for an element's facts, naming its actions only when `named`.
@@ -3570,6 +3719,77 @@ mod tests {
         assert_eq!(
             label(Some("x".repeat(200)), None).map(|text| text.chars().count()),
             Some(80)
+        );
+    }
+
+    // Finder's Info window names each section's disclosure triangle only through
+    // the static text it links as its title. A control with a name of its own
+    // keeps it, and its title element is never asked.
+    #[test]
+    fn a_nameless_control_goes_by_the_label_it_names_as_its_title() {
+        let never = || -> Result<Option<String>, Unread> {
+            panic!("a named control's title element was read")
+        };
+        let linked = |text: Option<&str>| label_else_linked(None, || Ok(text.map(String::from)));
+        assert_eq!(
+            label_else_linked(Some("Locked".to_string()), never),
+            Ok(Some("Locked".to_string()))
+        );
+        assert_eq!(
+            linked(Some("  More\nInfo: ")),
+            Ok(Some("More Info:".to_string()))
+        );
+        assert_eq!(linked(Some(" \n")), Ok(None));
+        assert_eq!(linked(None), Ok(None));
+        assert_eq!(
+            linked(Some(&"x".repeat(200))).map(|text| text.map(|text| text.chars().count())),
+            Ok(Some(80))
+        );
+        // A title that did not answer in time is the node's own failure.
+        assert_eq!(
+            label_else_linked(None, || Err(Unread::NoAnswer)),
+            Err(Unread::NoAnswer)
+        );
+    }
+
+    // Only a static text's value names another control: a field's contents never
+    // do, and a password field's are never even read, whether its role or its
+    // subrole says so.
+    #[test]
+    fn only_a_static_text_lends_its_text_as_a_title() {
+        let general = || Ok(Some("General:".to_string()));
+        assert_eq!(
+            linked_title_text(Some(STATIC_TEXT), None, general),
+            Ok(Some("General:".to_string()))
+        );
+        let never =
+            || -> Result<Option<String>, Unread> { panic!("a value that names nothing was read") };
+        for (role, subrole) in [
+            (Some("AXTextField"), None),
+            (Some("AXTextField"), Some(SECURE_TEXT_FIELD)),
+            (Some(SECURE_TEXT_FIELD), None),
+            (Some(STATIC_TEXT), Some(SECURE_TEXT_FIELD)),
+            (Some("AXButton"), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                linked_title_text(role, subrole, never),
+                Ok(None),
+                "{role:?} {subrole:?}"
+            );
+        }
+    }
+
+    // A title element that is gone or will not say names no title; one that does
+    // not answer in time stops the node that names it, as its own read would.
+    #[test]
+    fn only_a_late_title_element_fails_the_node_that_names_it() {
+        assert_eq!(linked_answer(Ok("General:")), Ok(Some("General:")));
+        assert_eq!(linked_answer::<&str>(Err(Unread::Gone)), Ok(None));
+        assert_eq!(linked_answer::<&str>(Err(Unread::Refused)), Ok(None));
+        assert_eq!(
+            linked_answer::<&str>(Err(Unread::NoAnswer)),
+            Err(Unread::NoAnswer)
         );
     }
 

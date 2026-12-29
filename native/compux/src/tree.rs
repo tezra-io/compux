@@ -187,8 +187,9 @@ pub struct Node {
     /// revalidated against.
     pub role: String,
     pub subrole: Option<String>,
-    /// Title, else description. NOT the value: a field's contents are its own
-    /// field, and using them as a name made a text box look like its text.
+    /// Title, else description; on macOS, else the static text it names as its
+    /// title. NOT the value: a field's contents are its own field, and using them
+    /// as a name made a text box look like its text.
     pub label: Option<String>,
     /// Bounded, and absent for a secure field.
     pub value: Option<String>,

@@ -268,7 +268,7 @@ One entry per listed node:
 | `element_ref` | when the reply can resolve references | `e1`, `e2`, … scoped to this reply's `observation_id`, as protocol 11. |
 | `role` | yes | The normalised role (§6.1). |
 | `native_role` | yes | The platform's own role, untouched (`AXButton`; on Linux the AT-SPI role name). |
-| `label` | when it has one | Title, else description; one line, at most 80 characters. |
+| `label` | when it has one | Title, else description; on macOS, a node with neither goes by the static text it names as its title (`AXTitleUIElement`). One line, at most 80 characters. |
 | `value` | when it has one | One line, at most 80 characters. **Never present for a secure field**, whose value is never read. |
 | `secure` | secure fields only | `true`: a password field. It says why there is no `value`. |
 | `enabled` | yes | |

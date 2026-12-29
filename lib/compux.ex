@@ -398,7 +398,8 @@ defmodule Compux do
 
   Each element carries an `element_ref` scoped to this reply's `observation_id`,
   its normalised `role` and the platform's own `native_role`, its `label` (the
-  control's title, else its description), its `value` (bounded, and absent for a
+  control's title, else its description, else on macOS the static text it names
+  as its title), its `value` (bounded, and absent for a
   secure field, which says `secure: true` instead), whether it is `enabled`, the `verbs` it has a route for, its
   states where known (`checked`, `expanded`, `selected`, `focused`), a `path` of up
   to three ancestor labels (nearest last, so two "Save" buttons are tellable
