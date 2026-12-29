@@ -2,7 +2,8 @@
 //
 //   --self-test-headless   the logic that needs no window: the wire, the placement
 //                          maths against a SYNTHETIC list of displays, the bounding of
-//                          an untrusted label, and the four event lines. This is what
+//                          an untrusted label, the four event lines, and the menu-bar
+//                          pictures compiled into this executable. This is what
 //                          CI runs, because a hosted runner's GUI session is not a
 //                          thing to depend on.
 //
@@ -76,8 +77,11 @@ enum SelfTest {
         checkContract(&checks)
         checkLabel(&checks)
         checkEvents(&checks)
+        checkMenuBarGlyph(&checks)
         return report(
-            checks, ok: "ok: wire, placement, size contract, label and event lines (no window)")
+            checks,
+            ok: "ok: wire, placement, size contract, label, event lines and menu-bar pictures"
+                + " (no window)")
     }
 
     static func windowed() -> Int32 {
@@ -87,6 +91,7 @@ enum SelfTest {
         checkContract(&checks)
         checkLabel(&checks)
         checkEvents(&checks)
+        checkMenuBarGlyph(&checks)
         checkOnScreen(&checks)
         return report(
             checks, ok: "ok: the panel showed, took no focus, and reported every press")
@@ -313,6 +318,35 @@ enum SelfTest {
         checks.equal(sink.takeLines(), [], "lines were taken twice")
     }
 
+    // --- the menu-bar pictures ------------------------------------------------
+
+    private static func checkMenuBarGlyph(_ checks: inout Checks) {
+        var drawn: [Data] = []
+        for activity in MenuBarGlyph.activities {
+            let name = MenuBarGlyph.name(for: activity)
+            let image = MenuBarGlyph.image(for: activity)
+            checks.expect(image.isTemplate, "\(name) is not a template")
+            checks.equal(image.size, NSSize(width: 18, height: 18), "\(name)'s size")
+            let reps = image.representations.compactMap { $0 as? NSBitmapImageRep }
+            checks.equal(reps.map(\.pixelsWide).sorted(), [18, 36], "\(name)'s pixel sizes")
+            guard let large = reps.first(where: { $0.pixelsWide == 36 }) else { continue }
+            checks.expect(inkedPixels(large) > 100, "\(name) is almost empty")
+            let bytes = large.tiffRepresentation ?? Data()
+            checks.expect(!drawn.contains(bytes), "\(name) draws the same as another state")
+            drawn.append(bytes)
+        }
+    }
+
+    private static func inkedPixels(_ rep: NSBitmapImageRep) -> Int {
+        var count = 0
+        for y in 0..<rep.pixelsHigh {
+            for x in 0..<rep.pixelsWide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.3 {
+                count += 1
+            }
+        }
+        return count
+    }
+
     // --- the half that needs a screen ----------------------------------------
 
     private static func checkOnScreen(_ checks: inout Checks) {
@@ -399,6 +433,7 @@ enum SelfTest {
         checks.equal(
             indicator.statusItem.menu?.item(at: 0)?.title, "Fermix — Unavailable",
             "the status menu's state")
+        checkStatusImage(&checks, indicator: indicator, .unavailable)
 
         indicator.apply(
             TargetState(
@@ -407,6 +442,7 @@ enum SelfTest {
         checks.expect(indicator.panel.isVisible, "a paused target lost its badge")
         checks.equal(indicator.pauseButton.title, "Resume", "the paused button")
         checks.equal(indicator.statusItem.menu?.item(at: 3)?.title, "Resume", "the paused menu")
+        checkStatusImage(&checks, indicator: indicator, .paused)
 
         // A window title from another application, spelled to break a badge.
         indicator.apply(
@@ -416,6 +452,7 @@ enum SelfTest {
         let label = indicator.statusItem.menu?.item(at: 1)?.title ?? ""
         checks.equal(label, "Evil App — one two three", "a hostile title")
         checks.equal(indicator.pauseButton.title, "Pause", "the working button")
+        checkStatusImage(&checks, indicator: indicator, .working)
 
         // The size contract, through the real layout engine: a title from another
         // application costs characters, never points, and never a button.
@@ -434,6 +471,17 @@ enum SelfTest {
         checks.expect(
             indicator.stopButton.frame.width >= 40,
             "a long title squeezed the Stop button to \(indicator.stopButton.frame.width)")
+    }
+
+    /// The menu-bar item shows the state's picture and no text beside it.
+    private static func checkStatusImage(
+        _ checks: inout Checks, indicator: Indicator, _ activity: TargetState.Activity
+    ) {
+        let name = MenuBarGlyph.name(for: activity)
+        checks.expect(
+            indicator.statusItem.button?.image === MenuBarGlyph.image(for: activity),
+            "the menu-bar item does not show \(name)")
+        checks.equal(indicator.statusItem.button?.title ?? "", "", "the menu-bar item's text")
     }
 
     /// Both surfaces, each writing exactly its own line and changing nothing on screen.
